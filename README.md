@@ -1,5 +1,14 @@
 # Toneshuttle 声梭
 
+> [!IMPORTANT]
+> **🎉 v0.3.0 重大版本公告：新增 Gemini 等原生音频模态听审闭环支持**
+>
+> 本版本通过本地 HTTP MCP（`toolbox_internal` → `creative`）向 **Gemini** 及其他支持原生音频理解的外部客户端开放 SynthV 进程级回环捕获（`capture_synthv_clip`）、有界本地音频切片（`slice_audio_clip`）、A/B 延迟对齐对比（`compare_synthv_clips`）以及按需内联音频预览（`includeInlineAudio: true`，默认关闭，≤ 20 秒 / ≤ 1 MiB），真正打通「捕获/切片 → 直接听审 → 调校 → A/B 复听」工作流。
+>
+> **🎉 v0.3.0 Major Release Announcement: Native Audio-Modality Listening Loop for Gemini & Audio-Capable Clients**
+>
+> This release exposes Toneshuttle's process-isolated SynthV clip capture (`capture_synthv_clip`), bounded local audio slicing (`slice_audio_clip`), latency-aligned A/B comparison (`compare_synthv_clips`), and opt-in inline MCP audio previews (`includeInlineAudio: true`, off by default, ≤ 20 s / ≤ 1 MiB) over the local HTTP MCP server (`toolbox_internal` → `creative`), enabling **Gemini** and other audio-capable clients to listen, diagnose, and iterate directly with Synthesizer V.
+
 Toneshuttle（声梭）是面向人声与音频创作的通用桌面工具箱，支持 Windows 和 macOS。它把音频准备、分析、音频转 MIDI、歌词处理和 AI Agent 集中在一个应用中，并通过本地 MCP 服务器和插件系统与其他工具协作。Synthesizer V 支持作为可选集成提供。
 
 本项目原名 Synthesizer V Toolbox。升级到 Toneshuttle 时，可执行文件、安装目录和数据目录会一并改为 Toneshuttle，设置、账号、插件和开机自启动自动迁移，应用内更新继续可用。
