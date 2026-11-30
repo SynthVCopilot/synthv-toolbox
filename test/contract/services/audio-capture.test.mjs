@@ -1,10 +1,25 @@
 import assert from "node:assert/strict";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { compiled } from "../_lib/load.mjs";
 import { assertProperty, fc } from "../_lib/props.mjs";
 
-const { amplitudeDb, clipMetrics, compareWaves, cropWave, decodeWave, encodeWave, estimateLag } = await compiled("services/audio-clip-analysis.js");
-const { captureCapability, parseCaptureTargets, resolveCaptureTarget, validateCaptureRequest, MAX_CLIP_SECONDS, MAX_GUARD_SECONDS } = await compiled("services/audio-capture.js");
+const { amplitudeDb, clipMetrics, compareWaves, cropWave, decodeWave, downsampleWave, encodeWave, estimateLag } = await compiled("services/audio-clip-analysis.js");
+const {
+  attachInlineAudioContent,
+  captureCapability,
+  createAudioCaptureService,
+  parseCaptureTargets,
+  resolveCaptureTarget,
+  validateCaptureRequest,
+  validatePreviewOptions,
+  MAX_CLIP_SECONDS,
+  MAX_GUARD_SECONDS,
+  MAX_INLINE_AUDIO_BYTES,
+  MAX_INLINE_AUDIO_SECONDS,
+} = await compiled("services/audio-capture.js");
 
 function riff(format, channels, sampleRate, bits, frames, extraChunk) {
   const data = Buffer.alloc(frames.length * channels * (bits / 8));
@@ -174,4 +189,112 @@ test("SynthV standalone processes are found by executable name on Windows and ma
   assert.equal(resolveCaptureTarget(targets, 9120).name, "Synthesizer V Studio 2 Pro.exe");
   assert.throws(() => resolveCaptureTarget(targets, 1), /No SynthV standalone process with PID 1/);
   assert.throws(() => resolveCaptureTarget([], null), /No running SynthV standalone process/);
+});
+
+test("downsampleWave preserves low-frequency phase at 16 kHz / 24 kHz and rejects unsupported target rates", () => {
+  const source = wave(Array.from({ length: 48000 }, (_, index) => Math.sin(2 * Math.PI * 440 * index / 48000) * 0.5), 48000);
+  const down16 = downsampleWave(source, 16000);
+  assert.equal(down16.sampleRate, 16000);
+  assert.equal(down16.samples.length, 16000);
+  const down24 = downsampleWave(source, 24000);
+  assert.equal(down24.sampleRate, 24000);
+  assert.equal(down24.samples.length, 24000);
+  const nonInt = downsampleWave(wave(Array.from({ length: 44100 }, (_, i) => Math.sin(2 * Math.PI * 220 * i / 44100)), 44100), 16000);
+  assert.equal(nonInt.sampleRate, 16000);
+  assert.equal(nonInt.samples.length, 16000);
+  assert.throws(() => downsampleWave(source, 8000), /16000, 24000/);
+});
+
+test("validatePreviewOptions enforces opt-in inline bounds and sample rate allowlist", () => {
+  assert.deepEqual(validatePreviewOptions({}, 25), { previewSampleRate: null, includeInlineAudio: false });
+  assert.deepEqual(validatePreviewOptions({ includeInlineAudio: true }, 10), { previewSampleRate: 16000, includeInlineAudio: true });
+  assert.deepEqual(validatePreviewOptions({ includeInlineAudio: true, previewSampleRate: 24000 }, 20), { previewSampleRate: 24000, includeInlineAudio: true });
+  assert.throws(() => validatePreviewOptions({ includeInlineAudio: true }, MAX_INLINE_AUDIO_SECONDS + 0.1), /at most 20 seconds/);
+  assert.throws(() => validatePreviewOptions({ previewSampleRate: 44100 }, 5), /16000, 24000/);
+});
+
+test("slice crops local WAV files into managed audio-slices with optional downsampling and rejects unsafe inputs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "audio-slice-"));
+  try {
+    const sourcePath = join(root, "source.wav");
+    const samples = Array.from({ length: 48000 * 2 }, (_, i) => Math.sin(2 * Math.PI * 330 * i / 48000) * 0.4);
+    await writeFile(sourcePath, encodeWave(wave(samples, 48000)));
+    const service = createAudioCaptureService({
+      platform: "win32",
+      systemVersion: "10.0.22631",
+      executablePath: join(root, "missing.exe"),
+      outputDirectory: join(root, "ab-captures"),
+      sliceDirectory: join(root, "audio-slices"),
+      transport: { async sessionToken() { return null; }, async playback() { return { status: "stopped", playheadSeconds: 0 }; } },
+    });
+    const sliced = await service.slice({ audioPath: sourcePath, startSeconds: 0.25, endSeconds: 1.25, sampleRate: 16000, includeInlineAudio: true, label: "verse1" });
+    assert.equal(sliced.sampleRate, 16000);
+    assert.equal(sliced.frames, 16000);
+    assert.equal(sliced.sourcePath, sourcePath);
+    const decoded = decodeWave(await readFile(sliced.outputPath));
+    assert.equal(decoded.sampleRate, 16000);
+    assert.equal(decoded.samples.length, 16000);
+    await assert.rejects(() => service.slice({ audioPath: "https://example.test/a.wav", startSeconds: 0, endSeconds: 1 }), /not a URL/);
+    await assert.rejects(() => service.slice({ audioPath: "relative.wav", startSeconds: 0, endSeconds: 1 }), /absolute local path/);
+    await assert.rejects(() => service.slice({ audioPath: sourcePath, startSeconds: 0, endSeconds: 21, includeInlineAudio: true }), /at most 20 seconds/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("attachInlineAudioContent stays text-only by default and enforces managed root and byte limits when opted in", async () => {
+  const root = await mkdtemp(join(tmpdir(), "inline-audio-"));
+  try {
+    const managedSlices = join(root, "audio-slices");
+    await mkdir(managedSlices, { recursive: true });
+    const smallPath = join(managedSlices, "small.wav");
+    const wavBytes = encodeWave(wave(Array.from({ length: 1600 }, () => 0.1), 16000));
+    await writeFile(smallPath, wavBytes);
+
+    const defaultResult = await attachInlineAudioContent(
+      "toolbox_internal",
+      { capability: "creative", operation: "slice_audio_clip", params: {} },
+      { outputPath: smallPath },
+      [managedSlices],
+    );
+    assert.equal(defaultResult.content.length, 1);
+    assert.equal(defaultResult.content[0].type, "text");
+
+    const optedIn = await attachInlineAudioContent(
+      "toolbox_internal",
+      { capability: "creative", operation: "slice_audio_clip", params: { includeInlineAudio: true } },
+      { outputPath: smallPath },
+      [managedSlices],
+    );
+    assert.equal(optedIn.content.length, 2);
+    assert.equal(optedIn.content[1].type, "audio");
+    assert.equal(optedIn.content[1].mimeType, "audio/wav");
+    assert.deepEqual(Buffer.from(optedIn.content[1].data, "base64"), wavBytes);
+
+    const outsidePath = join(root, "outside.wav");
+    await writeFile(outsidePath, wavBytes);
+    await assert.rejects(
+      () => attachInlineAudioContent(
+        "toolbox_internal",
+        { capability: "creative", operation: "slice_audio_clip", params: { includeInlineAudio: true } },
+        { outputPath: outsidePath },
+        [managedSlices],
+      ),
+      /escapes the managed audio output directories/,
+    );
+
+    const hugePath = join(managedSlices, "huge.wav");
+    await writeFile(hugePath, Buffer.alloc(MAX_INLINE_AUDIO_BYTES + 1));
+    await assert.rejects(
+      () => attachInlineAudioContent(
+        "toolbox_internal",
+        { capability: "creative", operation: "capture_synthv_clip", params: { includeInlineAudio: true } },
+        { outputPath: smallPath, previewPath: hugePath },
+        [managedSlices],
+      ),
+      /exceeds the 1048576-byte MCP inline limit/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

@@ -129,4 +129,14 @@ test("capture and compare commands run end to end against a fake SynthV and capt
     playback.status = "stopped"; playback.head = ORIGINAL_PLAYHEAD;
     assert.deepEqual((await readdir(outputDirectory)).sort(), before);
   });
+
+  await t.test("preview capture writes a 16 kHz preview WAV alongside the 48 kHz capture for listening loops", async () => {
+    const preview = await registry.invoke("capture_synthv_clip", { ...range, label: "preview-listen", previewSampleRate: 16000, includeInlineAudio: true });
+    assert.equal(preview.data.sampleRate, 48000);
+    assert.equal(preview.data.previewSampleRate, 16000);
+    assert.ok(typeof preview.data.previewPath === "string" && preview.data.previewPath.endsWith(".preview.wav"));
+    const previewWave = decodeWave(await readFile(preview.data.previewPath));
+    assert.equal(previewWave.sampleRate, 16000);
+    assert.equal(previewWave.samples.length, 8000);
+  });
 });

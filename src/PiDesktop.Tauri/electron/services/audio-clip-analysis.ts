@@ -29,6 +29,8 @@ export interface WaveComparison {
 
 export const MAX_WAV_BYTES = 128 * 1024 * 1024;
 export const MAX_LAG_MS = 1000;
+export const ALLOWED_PREVIEW_SAMPLE_RATES = [16_000, 24_000] as const;
+export type PreviewSampleRate = (typeof ALLOWED_PREVIEW_SAMPLE_RATES)[number];
 const WAVE_FORMAT_PCM = 1;
 const WAVE_FORMAT_IEEE_FLOAT = 3;
 const MIN_COMPARE_FRAMES = 480;
@@ -91,6 +93,56 @@ export function cropWave(wave: MonoWave, startSeconds: number, durationSeconds: 
   const end = start + Math.max(1, Math.round(durationSeconds * wave.sampleRate));
   if (end > wave.samples.length) throw new Error(`The capture is too short: it needs ${(end / wave.sampleRate).toFixed(3)} s but holds ${(wave.samples.length / wave.sampleRate).toFixed(3)} s.`);
   return { sampleRate: wave.sampleRate, samples: wave.samples.slice(start, end) };
+}
+
+/** Downsamples mono audio to 16 kHz or 24 kHz for lightweight listening previews with simple low-pass anti-aliasing. */
+export function downsampleWave(wave: MonoWave, targetSampleRate: number): MonoWave {
+  if (!ALLOWED_PREVIEW_SAMPLE_RATES.includes(targetSampleRate as PreviewSampleRate)) {
+    throw new Error(`Preview sampleRate must be one of ${ALLOWED_PREVIEW_SAMPLE_RATES.join(", ")}.`);
+  }
+  if (wave.sampleRate <= targetSampleRate) {
+    return { sampleRate: wave.sampleRate, samples: new Float32Array(wave.samples) };
+  }
+  const src = wave.samples;
+  if (wave.sampleRate % targetSampleRate === 0) {
+    const factor = wave.sampleRate / targetSampleRate;
+    const outLength = Math.max(1, Math.floor(src.length / factor));
+    const samples = new Float32Array(outLength);
+    // Symmetric triangular low-pass kernel spanning 2*factor - 1 taps to suppress aliasing before decimation.
+    const radius = factor;
+    for (let i = 0; i < outLength; i += 1) {
+      const center = i * factor + Math.floor(factor / 2);
+      let weightedSum = 0;
+      let weightTotal = 0;
+      const from = Math.max(0, center - radius + 1);
+      const to = Math.min(src.length - 1, center + radius - 1);
+      for (let j = from; j <= to; j += 1) {
+        const weight = radius - Math.abs(j - center);
+        weightedSum += src[j] * weight;
+        weightTotal += weight;
+      }
+      samples[i] = weightTotal > 0 ? weightedSum / weightTotal : 0;
+    }
+    return { sampleRate: targetSampleRate, samples };
+  }
+  const ratio = wave.sampleRate / targetSampleRate;
+  const outLength = Math.max(1, Math.round(src.length / ratio));
+  const samples = new Float32Array(outLength);
+  const halfWidth = ratio;
+  for (let i = 0; i < outLength; i += 1) {
+    const center = (i + 0.5) * ratio - 0.5;
+    const from = Math.max(0, Math.floor(center - halfWidth));
+    const to = Math.min(src.length - 1, Math.ceil(center + halfWidth));
+    let weightedSum = 0;
+    let weightTotal = 0;
+    for (let j = from; j <= to; j += 1) {
+      const weight = Math.max(0, 1 - Math.abs(j - center) / halfWidth);
+      weightedSum += src[j] * weight;
+      weightTotal += weight;
+    }
+    samples[i] = weightTotal > 0 ? weightedSum / weightTotal : 0;
+  }
+  return { sampleRate: targetSampleRate, samples };
 }
 
 export function amplitudeDb(value: number): number { return 20 * Math.log10(Math.max(value, 1e-9)); }

@@ -36,7 +36,16 @@
 - 响度、峰值、削波比例和高频变化；
 - 自动对齐偏移、有效重叠时长和变化分级。
 
-比较只返回结构化指标和本地文件路径，不把音频字节嵌入 Copilot 消息，也不上传音频。
+比较只返回结构化指标和本地文件路径，默认不把音频字节嵌入 Copilot 消息，也不上传音频。
+
+## MCP 暴露与音频模态听审（可选）
+
+为了配合具备原生音频理解能力的外部 MCP 宿主，以上能力同时经由本地 HTTP MCP 的 `toolbox_internal`（`capability: "creative"`）暴露：
+
+- `audio_capture_capability`、`list_synthv_capture_targets`、`capture_synthv_clip`、`compare_synthv_clips`；
+- `slice_audio_clip`：对显式提供的本地绝对路径音频做有界（≤ 30 秒）安全切片，`.wav` 走纯 TypeScript 裁切，常见非 WAV 格式经受管 FFmpeg 转为单声道 PCM16 WAV 后写入 `creative/audio-slices/`，绝不覆盖原文件。
+- **默认纯文本兼容**：不传额外标志时，所有工具仍仅返回结构化 JSON 指标与本地文件路径。
+- **显式内联音频开关**：仅当调用方对 `capture_synthv_clip` 或 `slice_audio_clip` 显式传入 `includeInlineAudio: true` 时，才限制时长 ≤ 20 秒、默认下采样至 `16000` Hz（或 `previewSampleRate` 指定的 `16000`/`24000`）单声道预览 WAV，并校验文件位于受管输出目录且体积 ≤ 1 MiB 后，在 MCP 响应中附加标准 `type: "audio"` 内容块；原始全采样率 `outputPath` 仍保留用于 `compare_synthv_clips`。当「设置 > 集成」关闭 SynthV 时，`capture_synthv_clip` 与 `list_synthv_capture_targets` 被拒绝，而纯本地 `slice_audio_clip`、`compare_synthv_clips` 与 `audio_capture_capability` 保持可用。
 
 ## 使用方式
 

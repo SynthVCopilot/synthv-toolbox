@@ -7,13 +7,14 @@ import { createCreativeBridge, CREATIVE_BRIDGE_COMMANDS } from "./creative-bridg
 import { generateLyricCandidates, reviewWorkflow, type Completion, type CreativeAiDeps } from "./creative-ai.js";
 import { COVER_COMMANDS } from "./cover-service.js";
 import { createTuningService, TUNING_COMMANDS, type TuningServiceOptions } from "./tuning-service.js";
+import type { AudioCaptureService, CaptureClipRequest, CompareClipsRequest, SliceClipRequest } from "./audio-capture.js";
 import type { EmbeddedBridge } from "./synthv-bridge.js";
 
 type Data = Record<string, any>;
 type TaskExecutor = (kind: string, args: Data, signal?: AbortSignal) => Promise<Data>;
 export interface CreativeService { invoke(command: string, args: Data, signal?: AbortSignal): Promise<unknown>; record(kind: string, parameters: Data, result: Data): Promise<void>; dispose?(): void; }
 
-export function createCreativeService(dataRoot: string, executeTask: TaskExecutor = async command => { throw new Error(`No component executor is configured for ${command}.`); }, bridge?: EmbeddedBridge, cover?: { invoke(command: string, args: Data): Promise<unknown> }, options: { backupsEnabled?: () => boolean; backupIntervalMs?: number; tuning?: Pick<TuningServiceOptions, "workMode" | "synthv" | "audio">; complete?: Completion } = {}): CreativeService {
+export function createCreativeService(dataRoot: string, executeTask: TaskExecutor = async command => { throw new Error(`No component executor is configured for ${command}.`); }, bridge?: EmbeddedBridge, cover?: { invoke(command: string, args: Data): Promise<unknown> }, options: { backupsEnabled?: () => boolean; backupIntervalMs?: number; audioCapture?: AudioCaptureService; tuning?: Pick<TuningServiceOptions, "workMode" | "synthv" | "audio">; complete?: Completion } = {}): CreativeService {
   const root = resolve(dataRoot), lyrics = createLyricService(root), connected = bridge ? createCreativeBridge(bridge) : undefined;
   const aiDeps: CreativeAiDeps = {
     complete: (system, input, signal) => options.complete ? options.complete(system, input, signal) : Promise.reject(new Error("The AI model is unavailable.")),
@@ -115,6 +116,31 @@ export function createCreativeService(dataRoot: string, executeTask: TaskExecuto
       const result = await tuning.invoke(command, args, signal) as Data;
       if (command === "apply_tuning_profile") await record(command, args, result);
       return result;
+    }
+    if (command === "audio_capture_capability") {
+      if (!options.audioCapture) throw new Error("Audio capture is unavailable.");
+      return options.audioCapture.capability();
+    }
+    if (command === "list_synthv_capture_targets") {
+      if (!options.audioCapture) throw new Error("Audio capture is unavailable.");
+      return options.audioCapture.listTargets();
+    }
+    if (command === "capture_synthv_clip") {
+      if (!options.audioCapture) throw new Error("Audio capture is unavailable.");
+      const clip = await options.audioCapture.capture(args as unknown as CaptureClipRequest);
+      await record("synthv-clip-capture", args, { kind: "synthv-clip-capture", summary: `Captured a ${clip.metrics.durationSeconds.toFixed(2)} s clip; its boundaries are accurate to about ${clip.boundaryUncertaintyMs.toFixed(0)} ms.`, outputPath: clip.outputPath, data: { ...clip } }).catch(() => undefined);
+      return clip;
+    }
+    if (command === "compare_synthv_clips") {
+      if (!options.audioCapture) throw new Error("Audio capture is unavailable.");
+      const comparison = await options.audioCapture.compare(args as unknown as CompareClipsRequest);
+      const offset = `${comparison.alignedLagMs >= 0 ? "+" : ""}${comparison.alignedLagMs.toFixed(1)}`;
+      await record("synthv-ab-compare", args, { kind: "synthv-ab-compare", summary: `A/B comparison: ${comparison.classification}, ${comparison.similarityPercent.toFixed(1)}% similar, aligned offset ${offset} ms.`, data: { ...comparison } }).catch(() => undefined);
+      return comparison;
+    }
+    if (command === "slice_audio_clip") {
+      if (!options.audioCapture) throw new Error("Audio slice is unavailable.");
+      return options.audioCapture.slice(args as unknown as SliceClipRequest);
     }
     if (command === "list_workflow_recipes") return recipes;
     if (command === "list_creative_history") return (await readList(await managed("creative-history", "entries.json"))).slice(0, limit(args.limit));

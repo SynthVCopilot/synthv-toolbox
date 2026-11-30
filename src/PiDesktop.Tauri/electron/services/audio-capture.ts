@@ -1,17 +1,30 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { extname, join, resolve } from "node:path";
+import { access, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { clipMetrics, compareWaves, cropWave, decodeWave, encodeWave, MAX_WAV_BYTES, type ClipMetrics, type WaveComparison } from "./audio-clip-analysis.js";
+import { ALLOWED_PREVIEW_SAMPLE_RATES, clipMetrics, compareWaves, cropWave, decodeWave, downsampleWave, encodeWave, MAX_WAV_BYTES, type ClipMetrics, type MonoWave, type PreviewSampleRate, type WaveComparison } from "./audio-clip-analysis.js";
+import { hostResultToToolResult, type McpContentBlock } from "./mcp-tools.js";
 import type { EmbeddedBridge } from "./synthv-bridge.js";
 
 export const MAX_CLIP_SECONDS = 30;
+export const MAX_INLINE_AUDIO_SECONDS = 20;
+export const MAX_INLINE_AUDIO_BYTES = 1_048_576;
+export const DEFAULT_INLINE_SAMPLE_RATE: PreviewSampleRate = 16_000;
 export const MAX_GUARD_SECONDS = 2;
+export const AUDIO_CAPTURE_MCP_OPERATIONS = [
+  "audio_capture_capability",
+  "list_synthv_capture_targets",
+  "capture_synthv_clip",
+  "compare_synthv_clips",
+  "slice_audio_clip",
+] as const;
 const MAX_LABEL_CHARACTERS = 40;
+const SLICE_FFMPEG_TIMEOUT_MS = 30_000;
+const ALLOWED_SLICE_EXTENSIONS = new Set([".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"]);
 const WINDOWS_PROCESS_LOOPBACK_BUILD = 20_348;
 const PLAYBACK_POLL_MS = 45;
 const STOP_SETTLE_MS = 80;
@@ -22,13 +35,19 @@ const MAC_TARGETS = ["synthv-studio", "synthesizer v flat", "synthesizer v studi
 
 export interface AudioCaptureCapability { supported: boolean; backend: string; detail: string; maxClipSeconds: number; }
 export interface AudioCaptureTarget { processId: number; name: string; }
-export interface CaptureClipRequest { processId?: number | null; startSeconds: number; endSeconds: number; preRollSeconds?: number; postRollSeconds?: number; label?: string; }
+export interface CaptureClipRequest { processId?: number | null; startSeconds: number; endSeconds: number; preRollSeconds?: number; postRollSeconds?: number; label?: string; previewSampleRate?: PreviewSampleRate; includeInlineAudio?: boolean; }
 export interface CapturePlan { processId: number | null; startSeconds: number; endSeconds: number; preRollSeconds: number; postRollSeconds: number; label: string; playFromSeconds: number; actualPreRollSeconds: number; playUntilSeconds: number; durationSeconds: number; }
+export interface CapturePreviewOptions { previewSampleRate: PreviewSampleRate | null; includeInlineAudio: boolean; }
 export interface CapturedClip {
-  outputPath: string; metadataPath: string; processId: number; processName: string; sessionToken: string | null;
+  outputPath: string; metadataPath: string; previewPath?: string; previewSampleRate?: number; processId: number; processName: string; sessionToken: string | null;
   requestedStartSeconds: number; requestedEndSeconds: number; actualPreRollSeconds: number;
   sampleRate: number; channels: 1; bitsPerSample: 16; frames: number; discontinuities: number; boundaryUncertaintyMs: number;
   sha256: string; metrics: ClipMetrics;
+}
+export interface SliceClipRequest { audioPath: string; startSeconds: number; endSeconds: number; sampleRate?: PreviewSampleRate; includeInlineAudio?: boolean; label?: string; }
+export interface SlicedClip {
+  outputPath: string; sourcePath: string; startSeconds: number; endSeconds: number; durationSeconds: number;
+  sampleRate: number; channels: 1; bitsPerSample: 16; frames: number; sha256: string; metrics: ClipMetrics;
 }
 export interface CompareClipsRequest { baselinePath: string; candidatePath: string; maxLagMs?: number; }
 export interface AbComparison extends WaveComparison { baselinePath: string; candidatePath: string; }
@@ -47,12 +66,15 @@ export interface AudioCaptureService {
   listTargets(): Promise<AudioCaptureTarget[]>;
   capture(request: CaptureClipRequest): Promise<CapturedClip>;
   compare(request: CompareClipsRequest): Promise<AbComparison>;
+  slice(request: SliceClipRequest): Promise<SlicedClip>;
 }
 export interface AudioCaptureServiceOptions {
   platform: string;
   systemVersion: string;
   executablePath: string;
   outputDirectory: string;
+  sliceDirectory?: string;
+  resolveFfmpeg?: () => Promise<{ ffmpeg: string }>;
   transport: CaptureTransport;
   startCapture?: NativeCaptureStarter;
   listTargets?: () => Promise<AudioCaptureTarget[]>;
@@ -101,6 +123,26 @@ export function validateCaptureRequest(input: Record<string, unknown>): CaptureP
   if ([...label].length > MAX_LABEL_CHARACTERS) throw new Error(`The clip label is limited to ${MAX_LABEL_CHARACTERS} characters.`);
   const playFromSeconds = Math.max(0, startSeconds - preRollSeconds);
   return { processId, startSeconds, endSeconds, preRollSeconds, postRollSeconds, label, playFromSeconds, actualPreRollSeconds: startSeconds - playFromSeconds, playUntilSeconds: endSeconds + postRollSeconds, durationSeconds: endSeconds - startSeconds };
+}
+
+export function validatePreviewOptions(input: Record<string, unknown>, durationSeconds: number): CapturePreviewOptions {
+  const includeInlineAudio = input.includeInlineAudio ?? false;
+  if (typeof includeInlineAudio !== "boolean") throw new Error("includeInlineAudio must be a boolean.");
+  const rawSampleRate = input.previewSampleRate ?? input.sampleRate;
+  let previewSampleRate: PreviewSampleRate | null = null;
+  if (rawSampleRate !== undefined && rawSampleRate !== null) {
+    if (typeof rawSampleRate !== "number" || !ALLOWED_PREVIEW_SAMPLE_RATES.includes(rawSampleRate as PreviewSampleRate)) {
+      throw new Error(`previewSampleRate must be one of ${ALLOWED_PREVIEW_SAMPLE_RATES.join(", ")}.`);
+    }
+    previewSampleRate = rawSampleRate as PreviewSampleRate;
+  }
+  if (includeInlineAudio) {
+    if (durationSeconds > MAX_INLINE_AUDIO_SECONDS) {
+      throw new Error(`Inline audio previews are at most ${MAX_INLINE_AUDIO_SECONDS} seconds long.`);
+    }
+    previewSampleRate ??= DEFAULT_INLINE_SAMPLE_RATE;
+  }
+  return { previewSampleRate, includeInlineAudio };
 }
 
 export function resolveCaptureTarget(targets: AudioCaptureTarget[], processId: number | null): AudioCaptureTarget {
@@ -201,6 +243,7 @@ export function createAudioCaptureService(options: AudioCaptureServiceOptions): 
     listTargets,
     async capture(request) {
       const plan = validateCaptureRequest(request as unknown as Record<string, unknown>);
+      const preview = validatePreviewOptions(request as unknown as Record<string, unknown>, plan.durationSeconds);
       const available = await capability();
       if (!available.supported) throw new Error(available.detail);
       const target = resolveCaptureTarget(await listTargets(), plan.processId);
@@ -213,6 +256,7 @@ export function createAudioCaptureService(options: AudioCaptureServiceOptions): 
       await mkdir(directory, { recursive: true });
       const stem = captureStem(plan.label, new Date(), randomUUID());
       const rawPath = join(directory, `${stem}.raw.wav`), outputPath = join(directory, `${stem}.wav`), metadataPath = join(directory, `${stem}.json`);
+      const previewPath = preview.previewSampleRate !== null ? join(directory, `${stem}.preview.wav`) : undefined;
       const discard = (...paths: string[]) => Promise.all(paths.map(path => rm(path, { force: true }))).then(() => undefined);
       const settle = <T>(promise: Promise<T>) => promise.then(value => ({ value }), (error: unknown) => ({ error: error instanceof Error ? error : new Error(String(error)) }));
 
@@ -250,14 +294,26 @@ export function createAudioCaptureService(options: AudioCaptureServiceOptions): 
       const metrics = clipMetrics(cropped);
       if (metrics.silentSampleRatio === 1) throw new Error(`No audio was captured from PID ${target.processId}. Check that the range contains rendered audio, that SynthV Bridge runs in this instance, and that system audio recording is allowed.`);
       await writeFile(outputPath, encoded, { flag: "wx" });
+      let actualPreviewRate: number | undefined;
+      if (previewPath && preview.previewSampleRate !== null) {
+        const previewWave = downsampleWave(cropped, preview.previewSampleRate);
+        actualPreviewRate = previewWave.sampleRate;
+        try {
+          await writeFile(previewPath, encodeWave(previewWave), { flag: "wx" });
+        } catch (error) {
+          await discard(outputPath, previewPath);
+          throw error;
+        }
+      }
       const clip: CapturedClip = {
-        outputPath, metadataPath, processId: target.processId, processName: target.name, sessionToken,
+        outputPath, metadataPath, ...(previewPath ? { previewPath, previewSampleRate: actualPreviewRate } : {}),
+        processId: target.processId, processName: target.name, sessionToken,
         requestedStartSeconds: plan.startSeconds, requestedEndSeconds: plan.endSeconds, actualPreRollSeconds: plan.actualPreRollSeconds,
         sampleRate: cropped.sampleRate, channels: 1, bitsPerSample: 16, frames: cropped.samples.length, discontinuities: 0,
         boundaryUncertaintyMs: roundTripMs / 2 + 10, sha256: createHash("sha256").update(encoded).digest("hex"), metrics,
       };
       try { await writeFile(metadataPath, JSON.stringify(clip, null, 2), { encoding: "utf8", flag: "wx" }); }
-      catch (error) { await discard(outputPath, metadataPath); throw error; }
+      catch (error) { await discard(outputPath, metadataPath, ...(previewPath ? [previewPath] : [])); throw error; }
       return clip;
     },
     async compare(request) {
@@ -266,6 +322,12 @@ export function createAudioCaptureService(options: AudioCaptureServiceOptions): 
       const [baselinePath, baseline] = await readClip(request.baselinePath, "A");
       const [candidatePath, candidate] = await readClip(request.candidatePath, "B");
       return { baselinePath, candidatePath, ...compareWaves(baseline, candidate, maxLagMs) };
+    },
+    async slice(request) {
+      return sliceLocalAudio(request, {
+        sliceDirectory: options.sliceDirectory ?? join(dirname(resolve(options.outputDirectory)), "audio-slices"),
+        resolveFfmpeg: options.resolveFfmpeg,
+      });
     },
   };
 }
@@ -291,6 +353,159 @@ export function registerAudioCaptureCommands(registry: { register(command: strin
     const offset = `${comparison.alignedLagMs >= 0 ? "+" : ""}${comparison.alignedLagMs.toFixed(1)}`;
     return recorded(args, { kind: "synthv-ab-compare", summary: `A/B comparison: ${CLASS_LABELS[comparison.classification]}, ${comparison.similarityPercent.toFixed(1)}% similar, aligned offset ${offset} ms.`, data: { ...comparison } });
   });
+  registry.register("slice_audio_clip", async args => service.slice(args as unknown as SliceClipRequest));
+}
+
+/** Attaches a bounded MCP `audio` content block only when the caller explicitly sets `includeInlineAudio: true`. */
+export async function attachInlineAudioContent(
+  toolName: string,
+  arguments_: Record<string, unknown>,
+  result: unknown,
+  allowedRoots: readonly string[],
+): Promise<{ content: McpContentBlock[]; structuredContent: Record<string, unknown> }> {
+  const base = hostResultToToolResult(result);
+  if (toolName !== "toolbox_internal" || arguments_.capability !== "creative") return base;
+  if (arguments_.operation !== "capture_synthv_clip" && arguments_.operation !== "slice_audio_clip") return base;
+  const params = arguments_.params;
+  if (!isPlainRecord(params) || params.includeInlineAudio !== true) return base;
+
+  const candidatePath = findInlineAudioPath(result);
+  if (!candidatePath) throw new Error("Inline audio preview requested, but the tool returned no output audio path.");
+  const resolvedCandidate = await realpath(candidatePath).catch(() => undefined);
+  if (!resolvedCandidate) throw new Error("Inline audio preview file does not exist.");
+
+  const resolvedRoots = (await Promise.all(allowedRoots.map(root => realpath(resolve(root)).catch(() => undefined))))
+    .filter((root): root is string => typeof root === "string");
+  const insideManagedRoot = resolvedRoots.some(root => {
+    const rel = relative(root, resolvedCandidate);
+    return rel !== "" && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
+  });
+  if (!insideManagedRoot) throw new Error("Inline audio preview path escapes the managed audio output directories.");
+
+  const info = await stat(resolvedCandidate);
+  if (!info.isFile()) throw new Error("Inline audio preview target is not a regular file.");
+  if (info.size > MAX_INLINE_AUDIO_BYTES) {
+    throw new Error(`Inline audio preview (${info.size} bytes) exceeds the ${MAX_INLINE_AUDIO_BYTES}-byte MCP inline limit; read the local WAV path instead.`);
+  }
+  const bytes = await readFile(resolvedCandidate);
+  return {
+    ...base,
+    content: [...base.content, { type: "audio", data: bytes.toString("base64"), mimeType: "audio/wav" }],
+  };
+}
+
+async function sliceLocalAudio(
+  request: SliceClipRequest,
+  options: { sliceDirectory: string; resolveFfmpeg?: () => Promise<{ ffmpeg: string }> },
+): Promise<SlicedClip> {
+  const rawInput = (request as unknown as Record<string, unknown>)?.audioPath;
+  if (typeof rawInput !== "string" || !rawInput.trim()) throw new Error("audioPath must be a non-empty local path.");
+  const trimmed = rawInput.trim();
+  if (trimmed.includes("\0") || trimmed.includes("://")) throw new Error("audioPath must be a local file path, not a URL.");
+  if (!isAbsolute(trimmed)) throw new Error("audioPath must be an absolute local path.");
+
+  const resolvedInput = resolve(trimmed);
+  const info = await stat(resolvedInput).catch(() => undefined);
+  if (!info?.isFile()) throw new Error(`Source audio file was not found: ${resolvedInput}`);
+  const extension = extname(resolvedInput).toLowerCase();
+  if (!ALLOWED_SLICE_EXTENSIONS.has(extension)) {
+    throw new Error(`Unsupported audio extension "${extension}". Supported: ${[...ALLOWED_SLICE_EXTENSIONS].join(", ")}.`);
+  }
+
+  const startSeconds = Number(request.startSeconds);
+  const endSeconds = Number(request.endSeconds);
+  if (!Number.isFinite(startSeconds) || !Number.isFinite(endSeconds)) throw new Error("startSeconds and endSeconds must be finite numbers.");
+  if (startSeconds < 0 || endSeconds <= startSeconds) throw new Error("The slice end must be after a non-negative start.");
+  const duration = endSeconds - startSeconds;
+  if (duration > MAX_CLIP_SECONDS) throw new Error(`Audio slices are at most ${MAX_CLIP_SECONDS} seconds long.`);
+
+  const preview = validatePreviewOptions(request as unknown as Record<string, unknown>, duration);
+  const label = request.label ?? "";
+  if (typeof label !== "string") throw new Error("label must be a string.");
+  if ([...label].length > MAX_LABEL_CHARACTERS) throw new Error(`The clip label is limited to ${MAX_LABEL_CHARACTERS} characters.`);
+
+  const outputDirectory = resolve(options.sliceDirectory);
+  await mkdir(outputDirectory, { recursive: true });
+  const outputPath = join(outputDirectory, `${captureStem(label || "slice", new Date(), randomUUID())}.wav`);
+
+  let wave: MonoWave;
+  let encoded: Buffer;
+  if (extension === ".wav") {
+    if (info.size > MAX_WAV_BYTES) throw new Error("Source WAV exceeds the 128 MiB limit.");
+    const source = decodeWave(await readFile(resolvedInput));
+    const cropped = cropWave(source, startSeconds, duration);
+    wave = preview.previewSampleRate !== null ? downsampleWave(cropped, preview.previewSampleRate) : cropped;
+    encoded = encodeWave(wave);
+    await writeFile(outputPath, encoded, { flag: "wx" });
+  } else {
+    if (!options.resolveFfmpeg) throw new Error("FFmpeg is required to slice non-WAV audio files.");
+    const { ffmpeg } = await options.resolveFfmpeg();
+    const targetSampleRate = preview.previewSampleRate ?? DEFAULT_INLINE_SAMPLE_RATE;
+    const args = [
+      "-nostdin", "-hide_banner", "-loglevel", "error",
+      "-ss", startSeconds.toFixed(6),
+      "-t", duration.toFixed(6),
+      "-i", resolvedInput,
+      "-vn", "-sn", "-dn",
+      "-ac", "1",
+      "-ar", String(targetSampleRate),
+      "-c:a", "pcm_s16le",
+      "-f", "wav",
+      outputPath,
+    ];
+    try {
+      await runSliceFfmpeg(ffmpeg, args);
+      encoded = await readFile(outputPath);
+      wave = decodeWave(encoded);
+    } catch (error) {
+      await rm(outputPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  return {
+    outputPath,
+    sourcePath: resolvedInput,
+    startSeconds,
+    endSeconds,
+    durationSeconds: wave.samples.length / wave.sampleRate,
+    sampleRate: wave.sampleRate,
+    channels: 1,
+    bitsPerSample: 16,
+    frames: wave.samples.length,
+    sha256: createHash("sha256").update(encoded).digest("hex"),
+    metrics: clipMetrics(wave),
+  };
+}
+
+function runSliceFfmpeg(ffmpeg: string, args: string[]): Promise<void> {
+  return new Promise((done, reject) => {
+    const child = spawn(ffmpeg, args, { windowsHide: true, shell: false, stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    const timer = setTimeout(() => { child.kill(); reject(new Error("FFmpeg slice timed out.")); }, SLICE_FFMPEG_TIMEOUT_MS);
+    child.stderr.on("data", chunk => { stderr += chunk; });
+    child.once("error", error => { clearTimeout(timer); reject(new Error(`FFmpeg could not run: ${error.message}`)); });
+    child.once("close", code => {
+      clearTimeout(timer);
+      if (code === 0) done();
+      else reject(new Error(stderr.trim() || `FFmpeg exited with code ${code}.`));
+    });
+  });
+}
+
+function findInlineAudioPath(result: unknown): string | undefined {
+  if (!isPlainRecord(result)) return undefined;
+  if (typeof result.previewPath === "string" && result.previewPath) return result.previewPath;
+  if (typeof result.outputPath === "string" && result.outputPath) return result.outputPath;
+  if (isPlainRecord(result.data)) {
+    if (typeof result.data.previewPath === "string" && result.data.previewPath) return result.data.previewPath;
+    if (typeof result.data.outputPath === "string" && result.data.outputPath) return result.data.outputPath;
+  }
+  return undefined;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 async function waitForPlayhead(transport: CaptureTransport, plan: CapturePlan): Promise<Error | undefined> {
