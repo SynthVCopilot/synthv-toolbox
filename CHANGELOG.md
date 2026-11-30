@@ -2,8 +2,9 @@
 
 本文件在 0.2.0 发布准备期间整理 0.1.6 之后的开发阶段。0.1.7、0.1.8 和 0.1.9 是本次为说明功能演进而归纳的阶段，并不表示曾分别完成正式发布。仓库已有的夜间预发布仍按其原有记录保留。
 
-## 未发布
+## 未发布（v0.3.0 准备）
 
+- **重大更新（支持 Gemini 等原生音频模态客户端）**：经由本地 HTTP MCP 的 `toolbox_internal`（`capability: "creative"`）开放 `audio_capture_capability`、`list_synthv_capture_targets`、`capture_synthv_clip`、`compare_synthv_clips` 与新增的有界切片工具 `slice_audio_clip`，并支持显式 `includeInlineAudio: true` 按需附带下采样单声道 MCP `audio` 预览块（默认关闭，≤ 20 秒、≤ 1 MiB、仅限受管输出目录）；关闭 SynthV 集成时自动门禁活体捕获并保留纯本地切片/对比能力。
 - 产品更名为 Toneshuttle（声梭），定位为通用的人声与音频创作工具箱。应用标识、Windows 安装注册和更新源保持不变，现有安装可直接升级。
 - Windows 可执行文件改名为 `Toneshuttle.exe`，按用户安装的目录从 `synthv-toolbox` 改为 `Toneshuttle`，数据目录也从 `synthv-toolbox` 改为 `Toneshuttle`（Windows 为 `%APPDATA%`，macOS 为 `~/Library/Application Support`）。首次启动新版本时数据目录整体迁移，设置、AI 凭据、SV2 账号槽位、MCP 令牌、插件、组件和历史都会保留，记录中的旧路径同步更新。如果旧版本仍在运行，新版本会提示先从托盘退出旧版本，退出后再启动即可完成迁移；如果旧目录中的文件被其他程序占用，本次启动继续使用旧目录，下次启动时重试，「设置 > 数据与平台」会说明原因。
 - 升级时桌面和开始菜单快捷方式会按新名称重建，开机自启动项会迁移到新的可执行文件并保留原来的启用状态。手动升级时如果旧版本正在运行，安装器会先询问再关闭它。固定到任务栏的图标无法迁移，需要重新固定。用 `/S` 静默安装且不自动启动时，需要手动启动一次新版本，开机自启动才会迁移。降级到旧版本时，旧版本看不到迁移后的数据。

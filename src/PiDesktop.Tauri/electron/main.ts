@@ -20,14 +20,14 @@ import { createCreativeRuntime } from "./services/creative-runtime.js";
 import { createMediaImporter } from "./services/media-importer.js";
 import { createCoverAudio } from "./services/cover-audio.js";
 import { resolveFfmpegBinaries } from "./services/component-audio-commands.js";
-import { bridgeCaptureTransport, captureExecutablePath, createAudioCaptureService } from "./services/audio-capture.js";
+import { attachInlineAudioContent, bridgeCaptureTransport, captureExecutablePath, createAudioCaptureService } from "./services/audio-capture.js";
 import { createCreativeService } from "./services/creative-service.js";
 import { createComponentExecutor } from "./services/component-executor.js";
 import { DesktopStateService, savedIntegrationPreference } from "./services/desktop-state.js";
 import { HostCapabilities } from "./services/host-capabilities.js";
 import { ClientError, HttpMcpServer } from "./services/http-mcp-server.js";
 import { agentSystemPrompt } from "./services/agent-identity.js";
-import { hostResultToToolResult, toolboxMcpTools } from "./services/mcp-tools.js";
+import { toolboxMcpTools } from "./services/mcp-tools.js";
 import { AUTOSTART_ARGUMENT, legacyExecutableCandidates, loginItemLookupPath, migrateAutostart } from "./services/autostart-migration.js";
 import { resolveUserDataDirectory, type DataDirectoryDecision } from "./services/user-data-migration.js";
 import { gatedBridge, loadEmbeddedBridge, SwitchableBridge, SYNTHV_OFF_MESSAGE, unavailableBridge } from "./services/synthv-bridge.js";
@@ -291,12 +291,14 @@ async function initializeServices(): Promise<void> {
   const audioCapture = createAudioCaptureService({
     platform: process.platform, systemVersion: process.getSystemVersion(),
     executablePath: captureExecutablePath(componentsRoot), outputDirectory: join(creativeRoot, "ab-captures"),
+    sliceDirectory: join(creativeRoot, "audio-slices"),
+    resolveFfmpeg: () => resolveFfmpegBinaries({ dataRoot: join(userData, "components") }),
     transport: bridgeCaptureTransport(gatedSynthvBridge),
   });
   const creative = createCreativeService(creativeRoot, async (command, args, signal) => {
     const runtime = await creativeRuntime.status();
     return createComponentExecutor(componentsRoot, runtime.ready ? runtime.pythonPath : undefined, undefined, { dataRoot: creativeRoot })(command, args, signal);
-  }, gatedSynthvBridge, cover, { backupsEnabled: () => desktop.synthvEnabled(), tuning: { workMode: () => desktop.agentWorkMode(), synthv, audio: audioCapture }, complete: (system, input, signal) => ai.complete(system, input, signal) });
+  }, gatedSynthvBridge, cover, { backupsEnabled: () => desktop.synthvEnabled(), audioCapture, tuning: { workMode: () => desktop.agentWorkMode(), synthv, audio: audioCapture }, complete: (system, input, signal) => ai.complete(system, input, signal) });
   const delivery = createSynthVDeliveryRegistry();
   // One process per enabled external server, shared by all sessions; nothing spawns until a session needs it.
   const externalMcp = new ExternalMcpPool({ clientVersion: app.getVersion() });
@@ -379,7 +381,12 @@ async function initializeServices(): Promise<void> {
   });
   const httpServer = new HttpMcpServer({
     mcpTools: async () => toolboxMcpTools(await runtimeHost.mcpTools()),
-    callMcpTool: async (name, arguments_) => hostResultToToolResult(await runtimeHost.callMcpTool(name, arguments_ as JsonValue)),
+    callMcpTool: async (name, arguments_) => attachInlineAudioContent(
+      name,
+      arguments_,
+      await runtimeHost.callMcpTool(name, arguments_ as JsonValue),
+      [join(creativeRoot, "ab-captures"), join(creativeRoot, "audio-slices")],
+    ),
     agentTask: args => { requireAiMode(desktop); return agentTasks!.invoke(args); },
     agentChat: async (input, conversationId) => {
       requireAiMode(desktop);

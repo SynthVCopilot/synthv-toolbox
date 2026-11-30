@@ -17,6 +17,7 @@ export const TOOLBOX_OPERATIONS: Readonly<Record<ToolboxMcpToolName, Readonly<Re
       "create_lyric_project", "save_lyric_project", "load_lyric_project", "list_lyric_projects", "restore_lyric_project_version", "export_lyric_project_text", "build_lyric_template", "lookup_chinese_rhyme",
       "read_lyric_bridge_selection", "preview_lyric_bridge_fit", "confirm_lyric_bridge_fit", "run_score_to_synthv", "run_retake_workbench",
       "run_audio_probe", "run_audio_to_project", "run_game_to_midi", "run_project_probe", "run_project_doctor", "add_project_reference", "export_project_without_parameters", "export_project_lyrics", "run_pronunciation_diagnostics", "run_render_review",
+      "audio_capture_capability", "list_synthv_capture_targets", "capture_synthv_clip", "compare_synthv_clips", "slice_audio_clip",
       "media_tasks", "preview_media_source", "queue_media_import", "queue_media_separation", "queue_cover", "cancel_media_task", "retry_media_task",
     ].map((operation) => [operation, ""])),
   },

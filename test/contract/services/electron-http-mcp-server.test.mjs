@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -9,6 +10,9 @@ import { importElectronSource } from "../../fixtures/electron-source.mjs";
 const root = dirname(dirname(dirname(dirname(fileURLToPath(import.meta.url)))));
 const { HttpMcpServer, ClientError, SUPPORTED_MCP_PROTOCOL_VERSIONS } = await importElectronSource("services/http-mcp-server.ts");
 const { TOOLBOX_OPERATIONS, hostResultToToolResult, toToolContent, toolboxMcpTools } = await importElectronSource("services/mcp-tools.ts");
+const { attachInlineAudioContent, createAudioCaptureService } = await importElectronSource("services/audio-capture.ts");
+const { encodeWave } = await importElectronSource("services/audio-clip-analysis.ts");
+const { drivesSynthV } = await importElectronSource("services/host-capabilities.ts");
 
 const token = "test-token-0123456789abcdefghijklmnopqrstuv";
 const authorization = { authorization: `Bearer ${token}` };
@@ -362,4 +366,71 @@ test("rotating the token takes effect at once without waiting for requests in fl
     release();
     await slow.stop();
   }
+});
+
+test("slice_audio_clip over HTTP MCP stays text-only by default, attaches audio on opt-in, and respects SynthV gating", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "http-mcp-audio-"));
+  const slicesDir = join(dir, "audio-slices");
+  const capturesDir = join(dir, "ab-captures");
+  await mkdir(slicesDir, { recursive: true });
+  await mkdir(capturesDir, { recursive: true });
+  const sourceWav = join(dir, "ref.wav");
+  await writeFile(sourceWav, encodeWave({ sampleRate: 48000, samples: Float32Array.from({ length: 48000 }, (_, i) => Math.sin(2 * Math.PI * 261.63 * i / 48000) * 0.3) }));
+
+  const captureService = createAudioCaptureService({
+    platform: "win32",
+    systemVersion: "10.0.22631",
+    executablePath: join(dir, "missing.exe"),
+    outputDirectory: capturesDir,
+    sliceDirectory: slicesDir,
+    transport: { async sessionToken() { return null; }, async playback() { return { status: "stopped", playheadSeconds: 0 }; } },
+  });
+
+  const audioHost = {
+    async mcpTools() { return toolboxMcpTools(["toolbox_internal"]); },
+    async callMcpTool(name, arguments_) {
+      if (name === "toolbox_internal" && arguments_.capability === "creative" && arguments_.operation === "slice_audio_clip") {
+        const sliced = await captureService.slice(arguments_.params);
+        return attachInlineAudioContent(name, arguments_, sliced, [capturesDir, slicesDir]);
+      }
+      return hostResultToToolResult({ ok: true });
+    },
+  };
+  const audioServer = new HttpMcpServer(audioHost);
+  t.after(async () => {
+    await audioServer.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const started = await audioServer.start(config({ internalEnabled: true }));
+
+  const list = await rpc(started.endpoint, 101, "tools/list");
+  const internalTool = list.body.result.tools.find((item) => item.name === "toolbox_internal");
+  for (const op of ["audio_capture_capability", "list_synthv_capture_targets", "capture_synthv_clip", "compare_synthv_clips", "slice_audio_clip"]) {
+    assert.ok(internalTool.description.includes(op), `toolbox_internal lists ${op}`);
+  }
+
+  const textOnly = await rpc(started.endpoint, 102, "tools/call", {
+    name: "toolbox_internal",
+    arguments: { capability: "creative", operation: "slice_audio_clip", params: { audioPath: sourceWav, startSeconds: 0, endSeconds: 0.5 } },
+  });
+  assert.equal(textOnly.body.result.isError, false);
+  assert.equal(textOnly.body.result.content.length, 1);
+  assert.equal(textOnly.body.result.content[0].type, "text");
+
+  const withAudio = await rpc(started.endpoint, 103, "tools/call", {
+    name: "toolbox_internal",
+    arguments: { capability: "creative", operation: "slice_audio_clip", params: { audioPath: sourceWav, startSeconds: 0, endSeconds: 0.5, sampleRate: 16000, includeInlineAudio: true } },
+  });
+  assert.equal(withAudio.body.result.isError, false);
+  assert.equal(withAudio.body.result.content.length, 2);
+  assert.equal(withAudio.body.result.content[0].type, "text");
+  assert.equal(withAudio.body.result.content[1].type, "audio");
+  assert.equal(withAudio.body.result.content[1].mimeType, "audio/wav");
+  assert.ok(withAudio.body.result.content[1].data.length > 0);
+
+  assert.equal(drivesSynthV("capture_synthv_clip", {}), true);
+  assert.equal(drivesSynthV("list_synthv_capture_targets", {}), true);
+  assert.equal(drivesSynthV("slice_audio_clip", { audioPath: sourceWav }), false);
+  assert.equal(drivesSynthV("compare_synthv_clips", {}), false);
+  assert.equal(drivesSynthV("audio_capture_capability", {}), false);
 });
