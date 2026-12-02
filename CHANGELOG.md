@@ -4,6 +4,7 @@
 
 ## 未发布
 
+- 组件中心新增可选的本地 Whisper 模型安装项（`Whisper Large V3 Turbo` 与 `Whisper Large V3`），支持队列下载、取消/重试、卸载清理，以及在 `pi-audio` 卡片内切换默认 `Small` / `Large V3 Turbo` / `Large V3` 模型用于歌词识别与翻唱填词（`faster-whisper` 与 Apple Silicon `mlx-whisper` 自动匹配对应仓库）。
 - 产品更名为 Toneshuttle（声梭），定位为通用的人声与音频创作工具箱。应用标识、Windows 安装注册和更新源保持不变，现有安装可直接升级。
 - Windows 可执行文件改名为 `Toneshuttle.exe`，按用户安装的目录从 `synthv-toolbox` 改为 `Toneshuttle`，数据目录也从 `synthv-toolbox` 改为 `Toneshuttle`（Windows 为 `%APPDATA%`，macOS 为 `~/Library/Application Support`）。首次启动新版本时数据目录整体迁移，设置、AI 凭据、SV2 账号槽位、MCP 令牌、插件、组件和历史都会保留，记录中的旧路径同步更新。如果旧版本仍在运行，新版本会提示先从托盘退出旧版本，退出后再启动即可完成迁移；如果旧目录中的文件被其他程序占用，本次启动继续使用旧目录，下次启动时重试，「设置 > 数据与平台」会说明原因。
 - 升级时桌面和开始菜单快捷方式会按新名称重建，开机自启动项会迁移到新的可执行文件并保留原来的启用状态。手动升级时如果旧版本正在运行，安装器会先询问再关闭它。固定到任务栏的图标无法迁移，需要重新固定。用 `/S` 静默安装且不自动启动时，需要手动启动一次新版本，开机自启动才会迁移。降级到旧版本时，旧版本看不到迁移后的数据。

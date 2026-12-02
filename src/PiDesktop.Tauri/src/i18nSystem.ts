@@ -2,6 +2,7 @@ import { addMessages } from "./i18n";
 
 addMessages("zh-CN", { system: {
   ffmpegLocalDirectory: "本地目录", ffmpegChooseDirectory: "选择包含 FFmpeg 的目录", chooseDirectory: "选择目录", savePath: "保存路径", clearSelection: "清除选择", manualDownload: "手动下载", ffmpegSource: "FFmpeg 来源", ffmpegSourceHelp: "选择包含 ffmpeg 和 ffprobe 的目录；清除后自动检测受管版本、内置版本或系统 PATH。",
+  whisperModelTitle: "Whisper 歌词识别模型", whisperModelHelp: "翻唱填词与歌词转录默认使用轻量 Small 模型；可在下方可选安装 Large V3 Turbo 或 Large V3 后在此切换。", whisperModelSelect: "当前识别模型", whisperModelSave: "保存模型", whisperModelSmall: "Whisper Small（默认轻量，~480 MB）", whisperModelTurbo: "Whisper Large V3 Turbo（高速高精度，~1.6 GB）", whisperModelLargeV3: "Whisper Large V3（最高精度，~3.1 GB）", whisperModelNotInstalled: "未安装",
   recovery: "设置恢复保护模式", recoveryTitle: "配置需要修复，原文件尚未被覆盖",
   recoveryDescription: "工具箱检测到设置文件无法安全读取，因此已停用所有设置写入。OAuth 凭据和账号映射不会被默认配置替换。",
   configFile: "配置文件", recoveryHelp: "请修复 JSON 与 schemaVersion，或从备份恢复此文件，然后重新启动@:{'brand.name'}。",
@@ -16,6 +17,7 @@ addMessages("zh-CN", { system: {
 
 addMessages("en", { system: {
   ffmpegLocalDirectory: "Local directory", ffmpegChooseDirectory: "Choose a directory containing FFmpeg", chooseDirectory: "Choose directory", savePath: "Save path", clearSelection: "Clear selection", manualDownload: "Manual download", ffmpegSource: "FFmpeg source", ffmpegSourceHelp: "Choose a directory containing ffmpeg and ffprobe. Clearing it restores detection of managed, bundled, or system PATH versions.",
+  whisperModelTitle: "Whisper lyrics recognition model", whisperModelHelp: "Cover and lyrics transcription defaults to lightweight Small; optionally install Large V3 Turbo or Large V3 below and switch here.", whisperModelSelect: "Active recognition model", whisperModelSave: "Save model", whisperModelSmall: "Whisper Small (default lightweight, ~480 MB)", whisperModelTurbo: "Whisper Large V3 Turbo (fast & accurate, ~1.6 GB)", whisperModelLargeV3: "Whisper Large V3 (highest accuracy, ~3.1 GB)", whisperModelNotInstalled: "not installed",
   recovery: "Settings recovery protection", recoveryTitle: "Settings need repair; the original file has been preserved",
   recoveryDescription: "The toolbox could not safely read its settings and has disabled settings writes. Default settings will not replace OAuth credentials or account mappings.",
   configFile: "Configuration file", recoveryHelp: "Repair the JSON and schemaVersion, or restore this file from a backup, then restart @:{'brand.name'}.",
