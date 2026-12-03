@@ -4,7 +4,7 @@ import { isAbsolute, resolve } from "node:path";
 import { projectDoctor, pronunciationDiagnostics } from "./component-diagnostics.js";
 
 type Data = Record<string, unknown>;
-type ExecutionOptions = { dataRoot?: string };
+type ExecutionOptions = { dataRoot?: string; whisperModel?: string };
 type ComponentExecution = (file: string, args: string[], env?: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<Data>;
 
 export function createComponentExecutor(
@@ -17,7 +17,11 @@ export function createComponentExecutor(
   const cvrs = resolve(componentsRoot, "cvrs", "cvrs.py");
   const separation = resolve(componentsRoot, "vocal-separation", "separate.py");
   const dataRoot = resolve(options.dataRoot ?? process.env.SYNTHV_TOOLBOX_DATA_ROOT ?? resolve(componentsRoot, ".data"));
-  const env = { ...process.env, SYNTHV_TOOLBOX_DATA_ROOT: dataRoot };
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    SYNTHV_TOOLBOX_DATA_ROOT: dataRoot,
+    ...(options.whisperModel ? { SYNTHV_TOOLBOX_WHISPER_MODEL: options.whisperModel } : {}),
+  };
 
   return async (command: string, args: Data, signal?: AbortSignal): Promise<Data> => {
     // Every component run below carries the caller's signal: stopping an agent run ends the Python process it started.

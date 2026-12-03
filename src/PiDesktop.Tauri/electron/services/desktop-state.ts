@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DEFAULT_AGENT_EFFORT, isAgentEffortLevel, type AgentEffortLevel } from "@synthv-toolbox/runtime-protocol";
 import { queryFfmpegStatus } from "./component-audio-commands.js";
+import { queryWhisperModels, type WhisperModelStatus } from "./whisper-models.js";
 import type { AiService } from "./ai-service.js";
 import { isIntegrationPreference, resolveSynthVIntegration, synthvDetected, type IntegrationId, type IntegrationPreference, type SynthVEvidence } from "./integrations.js";
 import type { ElectronRuntimeHost } from "./runtime-host.js";
@@ -86,12 +87,12 @@ export class DesktopStateService {
 
   async bootstrap(): Promise<Data> {
     const runtime = this.runtime.settingsSnapshot();
-    const [model, autostart, agentBudgets, creativeRuntime, ffmpeg, probe] = await Promise.all([this.ai.ai_provider_state(false), this.synthv.getAutostart(), this.ai.agent_budgets(), this.creativeRuntime?.status() ?? Promise.resolve({ready:false,detail:"本地音频运行环境尚未配置。"}), queryFfmpegStatus({dataRoot:join(this.root,"components")}), this.settings.integrations.synthv === "off" ? Promise.resolve(undefined) : this.probeSynthV()]);
+    const [model, autostart, agentBudgets, creativeRuntime, ffmpeg, whisper, probe] = await Promise.all([this.ai.ai_provider_state(false), this.synthv.getAutostart(), this.ai.agent_budgets(), this.creativeRuntime?.status() ?? Promise.resolve({ready:false,detail:"本地音频运行环境尚未配置。"}), queryFfmpegStatus({dataRoot:join(this.root,"components")}), queryWhisperModels({ componentsDataRoot: join(this.root, "components"), creativeDataRoot: join(this.root, "creative") }), this.settings.integrations.synthv === "off" ? Promise.resolve(undefined) : this.probeSynthV()]);
     const enabled = this.synthvEnabled();
     const synthv = enabled && probe ? probe : { installations: [], profiles: disabledProfiles(), bridgeConnected: false, errors: probe?.errors ?? [] };
     const bridgeLoaded = this.bridgeLoadError === undefined;
     const integration = { preference: this.settings.integrations.synthv, enabled, detected: synthvDetected(this.synthvEvidence), bridgeLoaded, errors: synthv.errors };
-    return { ...this.settings, integrations: { synthv: integration }, platform: process.platform, appVersion: this.appVersion, configPath: this.path(), dataDirectory: { path: this.root, migratedFrom: this.dataDirectory?.migratedFrom ?? null, deferred: this.dataDirectory?.deferred ?? null, legacyRemaining: this.dataDirectory?.legacyRemaining ?? null, setAside: this.dataDirectory?.setAside ?? null, fixupErrors: this.dataDirectory?.fixupErrors ?? [] }, settingsLoadError: null, model, bridgeBundled: bridgeLoaded, bridgeConnected: synthv.bridgeConnected, installations: synthv.installations, components: componentCatalog(synthv.profiles, creativeRuntime, ffmpeg, enabled), downloads: [], pluginInternalFunctionsEnabled: runtime.pluginInternalFunctionsEnabled, pluginAdvancedFunctionsEnabled: runtime.pluginAdvancedFunctionsEnabled, autostartEnabled: autostart.enabled, autostartError: autostart.error, svpAssociation: { supported: enabled && process.platform === "win32", registered: false, isDefault: false, detail: "Electron launch routing is available after the application is installed." }, sv2Profiles: synthv.profiles, agentBudgets };
+    return { ...this.settings, integrations: { synthv: integration }, platform: process.platform, appVersion: this.appVersion, configPath: this.path(), dataDirectory: { path: this.root, migratedFrom: this.dataDirectory?.migratedFrom ?? null, deferred: this.dataDirectory?.deferred ?? null, legacyRemaining: this.dataDirectory?.legacyRemaining ?? null, setAside: this.dataDirectory?.setAside ?? null, fixupErrors: this.dataDirectory?.fixupErrors ?? [] }, settingsLoadError: null, model, whisperModel: whisper.activeModel, bridgeBundled: bridgeLoaded, bridgeConnected: synthv.bridgeConnected, installations: synthv.installations, components: componentCatalog(synthv.profiles, creativeRuntime, ffmpeg, whisper.models, enabled), downloads: [], pluginInternalFunctionsEnabled: runtime.pluginInternalFunctionsEnabled, pluginAdvancedFunctionsEnabled: runtime.pluginAdvancedFunctionsEnabled, autostartEnabled: autostart.enabled, autostartError: autostart.error, svpAssociation: { supported: enabled && process.platform === "win32", registered: false, isDefault: false, detail: "Electron launch routing is available after the application is installed." }, sv2Profiles: synthv.profiles, agentBudgets };
   }
 
   /**
@@ -145,13 +146,26 @@ function requiredText(value: unknown, label: string): string { if (typeof value 
 function disabledProfiles(): Data {
   return { supported: false, canonicalPath: "", vaultPath: "", activeSlotId: null, canonicalRootExists: false, canImportCurrent: false, recoveryRequired: false, recoveryDetail: "", slots: [], blockers: [], concurrentProvider: { available: false, name: "Sandboxie", edition: "", version: "", installPath: "", detail: "The Synthesizer V integration is turned off." }, concurrentDefaults: { appSettings: false, voiceLibraries: false } };
 }
-function componentCatalog(profiles: Data, runtime: {ready:boolean;detail:string}, ffmpeg: {available:boolean;detail:string}, synthvEnabled: boolean): Data[] {
+function componentCatalog(profiles: Data, runtime: {ready:boolean;detail:string}, ffmpeg: {available:boolean;detail:string}, whisperModels: WhisperModelStatus[], synthvEnabled: boolean): Data[] {
   const sandbox = profiles.concurrentProvider as Data | undefined;
   return [
     { id: "ffmpeg", displayName: "FFmpeg", description: "Audio and video conversion runtime.", audience: "AI and manual workflows", installed: ffmpeg.available, downloaded: false, installable: false, removable: false, status: ffmpeg.detail },
     { id: "pi-audio", displayName: "pi-audio", description: "Audio feature and score analysis component.", audience: "AI and manual workflows", installed: runtime.ready, downloaded: false, installable: true, removable: false, status: runtime.detail },
     ...(synthvEnabled ? [{ id: "cvrs", displayName: "CVRS", description: "SynthV project inspection and export component.", audience: "AI and manual workflows", installed: runtime.ready, downloaded: false, installable: true, removable: false, status: runtime.detail }] : []),
     { id: "vocal-separation", displayName: "Vocal separation", description: "Local vocal and accompaniment separation component.", audience: "AI and manual workflows", installed: runtime.ready, downloaded: false, installable: true, removable: false, status: runtime.detail },
+    ...whisperModels
+      .filter(model => model.optional && model.componentId)
+      .map(model => ({
+        id: model.componentId!,
+        displayName: model.displayName,
+        description: model.description,
+        audience: "AI and manual workflows",
+        installed: model.installed,
+        downloaded: false,
+        installable: true,
+        removable: model.removable,
+        status: model.status,
+      })),
     ...(synthvEnabled ? [{ id: "sandboxie", displayName: "Sandboxie", description: "Windows isolation provider for concurrent SynthV profiles.", audience: "Windows concurrent profiles", installed: sandbox?.available === true, downloaded: false, installable: false, removable: false, status: String(sandbox?.detail ?? "Unavailable on this platform.") }] : []),
   ];
 }

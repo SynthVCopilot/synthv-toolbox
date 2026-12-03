@@ -18,7 +18,15 @@ export interface CreativeRuntime {
   status(): Promise<CreativeRuntimeStatus>;
   ensure(options?: { signal?: AbortSignal; onProgress?: (progress: number, detail: string) => void }): Promise<string>;
 }
-export interface ComponentAudioOptions { ffmpegPath?: string; dataRoot: string; creativeRuntime?: CreativeRuntime; run?: (file: string, args: string[], signal?: AbortSignal) => Promise<Result>; reveal?: (path: string) => Promise<void>; saveFile?: (defaultName: string) => Promise<string | undefined>; openExternal?: (url: string) => Promise<void>; }
+export interface WhisperModelsPort {
+  isOptionalComponentId(id: string): boolean;
+  displayName(componentId: string): string;
+  configuration(): Promise<unknown>;
+  setActiveModel(model: string): Promise<{ succeeded: boolean; summary: string; detail: string; activeModel: string }>;
+  install(componentId: string, options?: { signal?: AbortSignal; onProgress?: (progress: number, detail: string) => void }): Promise<{ modelId: string; backend: string; repo: string; snapshotPath: string; pythonPath: string }>;
+  remove(componentId: string): Promise<{ succeeded: boolean; summary: string; detail: string }>;
+}
+export interface ComponentAudioOptions { ffmpegPath?: string; dataRoot: string; creativeRuntime?: CreativeRuntime; whisperModels?: WhisperModelsPort; run?: (file: string, args: string[], signal?: AbortSignal) => Promise<Result>; reveal?: (path: string) => Promise<void>; saveFile?: (defaultName: string) => Promise<string | undefined>; openExternal?: (url: string) => Promise<void>; }
 
 // An aborted signal kills the process (spawn's own handling) and rejects with an AbortError.
 const runProcess = (file: string, args: string[], signal?: AbortSignal) => new Promise<Result>((done, reject) => {
@@ -95,6 +103,18 @@ export function registerComponentAudioCommands(registry: CommandRegistry, option
   const attempts = new Map<string, AbortController>();
   const generations = new Map<string, number>();
   const supportedComponents = new Set(["pi-audio", "cvrs", "vocal-separation"]);
+  const defaultWhisperComponentIds = new Set(["whisper-large-v3-turbo", "whisper-large-v3"]);
+  const isWhisperComponent = (id: string): boolean => options.whisperModels?.isOptionalComponentId(id) === true || defaultWhisperComponentIds.has(id);
+  const componentDisplayName = (componentId: string): string => {
+    if (options.whisperModels?.isOptionalComponentId(componentId)) return options.whisperModels.displayName(componentId);
+    return ({
+      "pi-audio": "Pi Audio",
+      cvrs: "CVRS",
+      "vocal-separation": "Vocal Separation",
+      "whisper-large-v3-turbo": "Whisper Large V3 Turbo",
+      "whisper-large-v3": "Whisper Large V3",
+    } as Record<string, string>)[componentId] ?? componentId;
+  };
   const runtimeStatus = async (): Promise<CreativeRuntimeStatus> => {
     if (!options.creativeRuntime) return { ready: false, missing: ["creative runtime"], detail: "The local creative Python runtime is not configured." };
     try {
@@ -111,8 +131,48 @@ export function registerComponentAudioCommands(registry: CommandRegistry, option
   };
   const install = async (task: Args, generation: number): Promise<void> => {
     const id = String(task.id);
+    const componentId = String(task.componentId);
     if (generations.get(id) !== generation || task.status !== "queued") return;
-    if (!supportedComponents.has(String(task.componentId))) {
+    if (isWhisperComponent(componentId)) {
+      if (!options.whisperModels) {
+        task.status = "failed"; task.error = "Whisper model installer is not configured.";
+        task.detail = task.error; task.updatedAt = new Date().toISOString(); return;
+      }
+      const controller = new AbortController();
+      attempts.set(id, controller);
+      task.status = "downloading"; task.progress = 0; task.error = null;
+      task.detail = `Preparing ${componentDisplayName(componentId)} download.`;
+      task.updatedAt = new Date().toISOString();
+      try {
+        const installed = await options.whisperModels.install(componentId, {
+          signal: controller.signal,
+          onProgress: (progress, detail) => {
+            if (controller.signal.aborted || generations.get(id) !== generation) return;
+            if (Number.isFinite(progress)) task.progress = Math.min(99, Math.max(0, progress));
+            task.status = Number(task.progress) >= 36 ? "downloading" : "installing";
+            task.detail = detail || `Downloading ${componentDisplayName(componentId)}.`;
+            task.updatedAt = new Date().toISOString();
+          },
+        });
+        if (controller.signal.aborted || generations.get(id) !== generation) return;
+        task.pythonPath = installed.pythonPath;
+        task.whisperModel = installed.modelId;
+        task.progress = 100; task.status = "completed"; task.error = null;
+        task.detail = `${componentDisplayName(componentId)} is installed and ready for lyrics transcription.`;
+        task.completedAt = new Date().toISOString(); task.updatedAt = task.completedAt;
+      } catch (error) {
+        if (generations.get(id) !== generation) return;
+        const cancelled = controller.signal.aborted;
+        task.status = cancelled ? "cancelled" : "failed";
+        task.error = cancelled ? null : error instanceof Error ? error.message : String(error);
+        task.detail = cancelled ? `${componentDisplayName(componentId)} download was cancelled.` : task.error;
+        task.completedAt = new Date().toISOString(); task.updatedAt = task.completedAt;
+      } finally {
+        if (attempts.get(id) === controller) attempts.delete(id);
+      }
+      return;
+    }
+    if (!supportedComponents.has(componentId)) {
       task.status = "failed"; task.error = "No managed installer is available for this component.";
       task.detail = task.error; task.updatedAt = new Date().toISOString(); return;
     }
@@ -157,6 +217,12 @@ export function registerComponentAudioCommands(registry: CommandRegistry, option
       if (attempts.get(id) === controller) attempts.delete(id);
     }
   };
+  registry.register("get_whisper_configuration", async () => options.whisperModels ? options.whisperModels.configuration() : { activeModel: "small", models: [] });
+  registry.register("set_whisper_model", async args => {
+    const model = text(args.model, "model");
+    if (!options.whisperModels) throw new Error("Whisper model management is not configured.");
+    return options.whisperModels.setActiveModel(model);
+  });
   registry.register("component_downloads", async () => tasks);
   registry.register("component_runtime_status", runtimeStatus);
   registry.register("queue_component_install", async args => {
@@ -164,9 +230,9 @@ export function registerComponentAudioCommands(registry: CommandRegistry, option
     const now = new Date().toISOString();
     const task: Args = {
       id: randomUUID(), componentId,
-      displayName: ({ "pi-audio": "Pi Audio", cvrs: "CVRS", "vocal-separation": "Vocal Separation" } as Record<string, string>)[componentId] ?? componentId,
+      displayName: componentDisplayName(componentId),
       status: "queued", downloadedBytes: 0, totalBytes: null,
-      progress: 0, error: null, detail: "Queued local runtime preparation.", createdAt: now, updatedAt: now,
+      progress: 0, error: null, detail: isWhisperComponent(componentId) ? "Queued optional Whisper model download." : "Queued local runtime preparation.", createdAt: now, updatedAt: now,
     };
     tasks.unshift(task);
     beginInstall(task);
@@ -178,7 +244,8 @@ export function registerComponentAudioCommands(registry: CommandRegistry, option
       const id = String(task.id);
       attempts.get(id)?.abort();
       generations.set(id, (generations.get(id) ?? 0) + 1);
-      task.status = "cancelled"; task.error = null; task.detail = "Runtime preparation was cancelled.";
+      task.status = "cancelled"; task.error = null;
+      task.detail = isWhisperComponent(String(task.componentId)) ? `${componentDisplayName(String(task.componentId))} download was cancelled.` : "Runtime preparation was cancelled.";
       task.completedAt = new Date().toISOString(); task.updatedAt = task.completedAt;
     }
     return tasks;
@@ -188,13 +255,21 @@ export function registerComponentAudioCommands(registry: CommandRegistry, option
     if (["failed", "cancelled"].includes(String(task.status))) {
       attempts.get(String(task.id))?.abort();
       task.status = "queued"; task.progress = 0; task.error = null;
-      task.detail = "Queued local runtime preparation."; delete task.completedAt; delete task.pythonPath;
+      task.detail = isWhisperComponent(String(task.componentId)) ? "Queued optional Whisper model download." : "Queued local runtime preparation."; delete task.completedAt; delete task.pythonPath; delete task.whisperModel;
       task.updatedAt = new Date().toISOString();
       beginInstall(task);
     }
     return tasks;
   });
-  registry.register("open_downloaded_component", async () => { throw new Error("There is no downloaded installer to open."); }); registry.register("remove_local_component", async () => { throw new Error("Bundled components cannot be removed separately."); });
+  registry.register("open_downloaded_component", async () => { throw new Error("There is no downloaded installer to open."); });
+  registry.register("remove_local_component", async args => {
+    const componentId = typeof args?.id === "string" ? args.id.trim() : "";
+    if (componentId && isWhisperComponent(componentId)) {
+      if (!options.whisperModels) throw new Error("Whisper model management is not configured.");
+      return options.whisperModels.remove(componentId);
+    }
+    throw new Error("Bundled components cannot be removed separately.");
+  });
 }
 
 function prepareArgs(request: AudioRequest, input: string, output: string): string[] { const args = ["-y"]; if (valid(request.startSeconds, 0)) args.push("-ss", String(request.startSeconds)); args.push("-i", input); if (valid(request.durationSeconds, Number.EPSILON)) args.push("-t", String(request.durationSeconds)); if (request.sampleRate !== undefined) args.push("-ar", String(integer(request.sampleRate, 8_000, 384_000, "sampleRate"))); if (request.channels !== undefined) args.push("-ac", String(integer(request.channels, 1, 8, "channels"))); args.push("-c:a", { s16: "pcm_s16le", s24: "pcm_s24le", f32: "pcm_f32le" }[request.sampleFormat ?? "s24"], output); return args; }

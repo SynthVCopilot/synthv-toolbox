@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { lstat, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-export interface CoverAudioOptions { dataRoot: string; componentsRoot: string; python?: string; ffmpegPath?: string; }
+export interface CoverAudioOptions { dataRoot: string; componentsRoot: string; python?: string; ffmpegPath?: string; resolveWhisperModel?: () => Promise<string>; }
 export interface CoverAudioProgress { phase: "separating" | "transcribing-and-extracting"; percent: number; }
 export interface CoverAudioResult {
   vocalPath: string; instrumentalPath: string; model: string; device: string; separationId: string;
@@ -60,10 +60,11 @@ export function createCoverAudio(options: CoverAudioOptions) {
     }
   };
 
-  const transcribeAndExtract = async (vocalPath: string, runOptions: RunOptions & { lyrics?: string } = {}): Promise<CoverExtractResult> => {
+  const transcribeAndExtract = async (vocalPath: string, runOptions: RunOptions & { lyrics?: string; whisperModel?: string } = {}): Promise<CoverExtractResult> => {
     await validateInput(vocalPath);
     const runId = randomUUID();
     const lyricsFile = runOptions.lyrics === undefined ? undefined : join(dataRoot, "tmp", "cover-lyrics-" + runId + ".txt");
+    const whisperModel = runOptions.whisperModel ?? (lyricsFile ? undefined : await options.resolveWhisperModel?.());
     runOptions.onProgress?.({ phase: "transcribing-and-extracting", percent: 0 });
     try {
       const args = [audioScript, "transcribe-extract", vocalPath, "--run-id", runId];
@@ -71,9 +72,12 @@ export function createCoverAudio(options: CoverAudioOptions) {
         await mkdir(dirname(lyricsFile), { recursive: true });
         await writeFile(lyricsFile, runOptions.lyrics!, { flag: "wx", mode: 0o600 });
         args.push("--lyrics-file", lyricsFile);
+      } else if (whisperModel) {
+        args.push("--whisper-model", whisperModel);
       }
+      const env = whisperModel ? { ...runtimeEnv(), SYNTHV_TOOLBOX_WHISPER_MODEL: whisperModel } : runtimeEnv();
       const result = await runJson<ExtractionJson>(
-        python, args, runtimeEnv(), runOptions.signal, () => cleanupRun(dataRoot, "cover-audio", runId),
+        python, args, env, runOptions.signal, () => cleanupRun(dataRoot, "cover-audio", runId),
       );
       const outputs = [result.midiPath, result.lyricsPath, result.segmentsPath, result.analysisPath, result.notesPath, result.rawNotesPath];
       await Promise.all(outputs.map(path => validateOwnedFile(dataRoot, path)));

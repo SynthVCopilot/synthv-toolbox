@@ -605,19 +605,102 @@ def map_lyrics_to_notes(lyrics_file: str, notes):
     }
 
 
-def transcribe_words(audio_path: str):
+WHISPER_MODELS = {
+    "small": {
+        "faster_whisper_repo": "Systran/faster-whisper-small",
+        "mlx_repo": "mlx-community/whisper-small-mlx",
+    },
+    "large-v3-turbo": {
+        "faster_whisper_repo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+        "mlx_repo": "mlx-community/whisper-large-v3-turbo",
+    },
+    "large-v3": {
+        "faster_whisper_repo": "Systran/faster-whisper-large-v3",
+        "mlx_repo": "mlx-community/whisper-large-v3-mlx",
+    },
+}
+WHISPER_MODEL_ALIASES = {"turbo": "large-v3-turbo"}
+
+
+def resolve_whisper_model(requested: str | None = None):
+    raw = (requested if requested is not None else os.environ.get("SYNTHV_TOOLBOX_WHISPER_MODEL", "")).strip().lower()
+    if not raw:
+        raw = "small"
+    model_id = WHISPER_MODEL_ALIASES.get(raw, raw)
+    if model_id not in WHISPER_MODELS:
+        allowed = ", ".join(WHISPER_MODELS.keys())
+        raise ValueError(f"不支持的 Whisper 模型 '{requested or raw}'；可选值：{allowed}。")
+    return model_id, WHISPER_MODELS[model_id]
+
+
+def _is_mlx_apple_silicon() -> bool:
+    return sys.platform == "darwin" and __import__("platform").machine() == "arm64"
+
+
+def _whisper_cache_dir() -> str | None:
+    explicit = os.environ.get("HF_HUB_CACHE", "").strip()
+    if explicit:
+        return explicit
+    if os.environ.get("SYNTHV_TOOLBOX_DATA_ROOT", "").strip():
+        return str(data_root() / "models" / "huggingface" / "hub")
+    return None
+
+
+def cmd_download_whisper(args):
+    import contextlib
+    import pathlib
+
+    model_id, spec = resolve_whisper_model(args.model)
+    cache_dir = _whisper_cache_dir()
+    if cache_dir:
+        pathlib.Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    if _is_mlx_apple_silicon():
+        try:
+            from huggingface_hub import snapshot_download
+        except ImportError as exc:
+            raise RuntimeError("Apple Silicon 下载 Whisper 模型依赖 huggingface-hub 缺失。") from exc
+        repo = spec["mlx_repo"]
+        with contextlib.redirect_stdout(sys.stderr):
+            snapshot_path = snapshot_download(repo_id=repo, cache_dir=cache_dir)
+        backend = "mlx-whisper"
+    else:
+        try:
+            from faster_whisper import download_model
+        except ImportError as exc:
+            raise RuntimeError("下载 Whisper 模型依赖 faster-whisper 缺失；请先准备本地音频运行环境。") from exc
+        repo = spec["faster_whisper_repo"]
+        with contextlib.redirect_stdout(sys.stderr):
+            snapshot_path = download_model(repo, cache_dir=cache_dir)
+        backend = "faster-whisper"
+    resolved = pathlib.Path(snapshot_path).resolve()
+    if not resolved.is_dir():
+        raise RuntimeError(f"Whisper 模型目录无效：{resolved}")
+    return {
+        "tool": "pi-audio/download-whisper",
+        "model": model_id,
+        "backend": backend,
+        "repo": repo,
+        "snapshotPath": str(resolved),
+    }
+
+
+def transcribe_words(audio_path: str, whisper_model: str | None = None):
     """Return local Whisper word timing evidence and the backend actually used."""
     mode = os.environ.get("SYNTHV_TOOLBOX_INFERENCE_DEVICE", "auto").strip().lower() or "auto"
     if mode not in {"auto", "cpu"}:
         raise ValueError("SYNTHV_TOOLBOX_INFERENCE_DEVICE must be 'auto' or 'cpu'.")
-    if mode == "auto" and sys.platform == "darwin" and __import__("platform").machine() == "arm64":
+    model_id, spec = resolve_whisper_model(whisper_model)
+    cache_dir = _whisper_cache_dir()
+    if mode == "auto" and _is_mlx_apple_silicon():
         try:
             import mlx_whisper
         except ImportError as exc:
             raise RuntimeError("Apple Silicon 自动歌词识别依赖 mlx-whisper 缺失。") from exc
         import contextlib
 
-        model_repo = os.environ.get("SYNTHV_TOOLBOX_MLX_WHISPER_MODEL", "mlx-community/whisper-small-mlx")
+        explicit_mlx_repo = os.environ.get("SYNTHV_TOOLBOX_MLX_WHISPER_MODEL", "").strip()
+        explicit_model = whisper_model is not None or bool(os.environ.get("SYNTHV_TOOLBOX_WHISPER_MODEL", "").strip())
+        model_repo = spec["mlx_repo"] if explicit_model or not explicit_mlx_repo else explicit_mlx_repo
         with contextlib.redirect_stdout(sys.stderr):
             result = mlx_whisper.transcribe(
                 audio_path, path_or_hf_repo=model_repo, word_timestamps=True,
@@ -633,7 +716,7 @@ def transcribe_words(audio_path: str):
         if not words:
             raise RuntimeError("MLX Whisper 没有返回带时间戳的词；未写入猜测的歌词或音素。")
         return words, str(result.get("language", "unknown")), {
-            "backend": "mlx-whisper", "model": model_repo, "device": "mps",
+            "backend": "mlx-whisper", "model": model_id, "modelRepo": model_repo, "device": "mps",
             "languageProbability": result.get("language_probability"),
             "wordCount": len(words), "timingBasis": "whisper word timestamps",
         }, result.get("segments", [])
@@ -653,7 +736,8 @@ def transcribe_words(audio_path: str):
         if cuda_devices < 1:
             raise RuntimeError("当前平台没有受支持的 Whisper 硬件后端；CPU 仅支持显式测试覆盖。")
         device, compute_type = "cuda", "float16"
-    model = WhisperModel("small", device=device, compute_type=compute_type)
+    repo = spec["faster_whisper_repo"]
+    model = WhisperModel(repo, device=device, compute_type=compute_type, download_root=cache_dir)
     segments, info = model.transcribe(
         audio_path, beam_size=5, word_timestamps=True, vad_filter=False,
         condition_on_previous_text=False,
@@ -669,7 +753,7 @@ def transcribe_words(audio_path: str):
     if not words:
         raise RuntimeError("自动歌词识别没有返回带时间戳的词；未写入猜测的歌词或音素。")
     return words, str(info.language or "unknown"), {
-        "backend": "faster-whisper", "model": "small", "device": device,
+        "backend": "faster-whisper", "model": model_id, "modelRepo": repo, "device": device,
         "languageProbability": getattr(info, "language_probability", None),
         "wordCount": len(words), "timingBasis": "whisper word timestamps",
     }, segment_rows
@@ -912,7 +996,7 @@ def cmd_pair_diff(args) -> dict:
         lyric_texts, lyric_result = map_lyrics_to_notes(args.lyrics_file, mono)
         markers = [{"lyric": lyric, "phoneset": None, "phoneme": None} for lyric in lyric_texts]
     elif args.transcribe:
-        words, language, _transcription, _segments = transcribe_words(args.vocal)
+        words, language, _transcription, _segments = transcribe_words(args.vocal, getattr(args, "whisper_model", None))
         markers, lyric_result = map_transcription_to_notes(words, mono, language)
         lyric_texts = [marker["lyric"] for marker in markers]
     else:
@@ -1050,7 +1134,7 @@ def cmd_transcribe_extract(args):
                          "language": language, "source": "manual sequence mapping; no acoustic timing evidence"}
             lyric_source = "provided"
         else:
-            words, language, asr, segments = transcribe_words(str(source))
+            words, language, asr, segments = transcribe_words(str(source), getattr(args, "whisper_model", None))
             markers, alignment = map_transcription_to_notes(words, mono, language)
             transcript = " ".join(str(segment.get("text", "")).strip() for segment in segments).strip()
             lyric_source = "automatic-transcription"
@@ -1152,6 +1236,7 @@ def main():
     )
     d.add_argument("--output-external", action="store_true", help="允许调用方验证过的外部输出路径")
     d.add_argument("--transcribe", action="store_true", help="自动识别歌词并写入词典音素标记")
+    d.add_argument("--whisper-model", choices=["small", "large-v3-turbo", "turbo", "large-v3"], help="可选 Whisper 识别模型（默认读取环境变量或 small）")
     d.set_defaults(fn=cmd_pair_diff)
 
     s = sub.add_parser("source-style", help="离线提取参考演唱特征")
@@ -1162,7 +1247,12 @@ def main():
     c.add_argument("audio")
     c.add_argument("--lyrics-file", help="可选 UTF-8 歌词文本；自动识别仍会生成分词时间证据")
     c.add_argument("--run-id", help="调用方提供的 UUID 输出目录标识")
+    c.add_argument("--whisper-model", choices=["small", "large-v3-turbo", "turbo", "large-v3"], help="可选 Whisper 识别模型（默认读取环境变量或 small）")
     c.set_defaults(fn=cmd_transcribe_extract)
+
+    w = sub.add_parser("download-whisper", help="下载指定可选 Whisper 模型到本地 HuggingFace 缓存")
+    w.add_argument("--model", required=True, choices=["small", "large-v3-turbo", "turbo", "large-v3"], help="要下载的 Whisper 模型标识")
+    w.set_defaults(fn=cmd_download_whisper)
 
     args = ap.parse_args()
     try:

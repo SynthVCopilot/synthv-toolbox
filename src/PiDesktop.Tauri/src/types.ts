@@ -344,6 +344,27 @@ export interface SvpAssociationState {
   detail: string;
 }
 
+export type WhisperModelId = "small" | "large-v3-turbo" | "large-v3";
+
+export interface WhisperModelStatus {
+  id: WhisperModelId;
+  componentId?: "whisper-large-v3-turbo" | "whisper-large-v3";
+  displayName: string;
+  description: string;
+  approxSize: string;
+  repo: string;
+  optional: boolean;
+  installed: boolean;
+  removable: boolean;
+  active: boolean;
+  status: string;
+}
+
+export interface WhisperConfiguration {
+  activeModel: WhisperModelId;
+  models: WhisperModelStatus[];
+}
+
 export interface ComponentInfo {
   id: string;
   displayName: string;
@@ -426,6 +447,7 @@ export interface BootstrapState {
   dataDirectory?: DataDirectoryState;
   settingsLoadError?: string | null;
   model?: ModelSummary;
+  whisperModel?: WhisperModelId;
   scriptsPath?: string;
   bridgeBundled: boolean;
   bridgeConnected: boolean;

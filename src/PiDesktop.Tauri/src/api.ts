@@ -74,6 +74,8 @@ import type {
   WorkflowRecipe,
   WorkflowResult,
   RhymeMatchMode,
+  WhisperConfiguration,
+  WhisperModelId,
 } from "./types";
 
 const preview = !hasDesktopBridge();
@@ -128,8 +130,9 @@ let previewMediaTasks: MediaTaskSnapshot[] = [];
 let previewLyricProjects: LyricProject[] = [];
 let previewLyricBridgeGeneration = 0;
 let previewLyricBridgePreviewToken: string | undefined;
-const previewManagedComponentIds = new Set(["pi-audio", "cvrs", "media-fetcher", "vocal-separation"]);
+const previewManagedComponentIds = new Set(["pi-audio", "cvrs", "media-fetcher", "vocal-separation", "whisper-large-v3-turbo", "whisper-large-v3"]);
 const previewInstalledManagedComponentIds = new Set(["cvrs"]);
+let previewWhisperModel: WhisperModelId = "small";
 let previewActiveAiProvider: AiProviderId = "anthropic";
 let previewAiProviders: AiProviderSummary[] = [{
   id: "anthropic",
@@ -472,6 +475,8 @@ const previewBaseState = (): BootstrapState => ({
     { id: "cvrs", displayName: "CVRS 工程工具", description: "工程探测、安全副本、无参导出与 LRC。", audience: "AI 与人工", installed: previewInstalledManagedComponentIds.has("cvrs"), downloaded: false, installable: true, removable: previewInstalledManagedComponentIds.has("cvrs"), status: previewInstalledManagedComponentIds.has("cvrs") ? "已就绪" : "可由 Toolbox 内置下载器下载" },
     { id: "media-fetcher", displayName: "媒体导入器", description: "固定版本 yt-dlp，用于显式 Bilibili/YouTube URL 导入。", audience: "AI 与人工", installed: previewInstalledManagedComponentIds.has("media-fetcher"), downloaded: false, installable: true, removable: previewInstalledManagedComponentIds.has("media-fetcher"), status: previewInstalledManagedComponentIds.has("media-fetcher") ? "已就绪" : "可由 Toolbox 内置下载器下载" },
     { id: "vocal-separation", displayName: "人声伴奏分离", description: "使用 Demucs htdemucs 把单个混音分成 vocals 与 inst。", audience: "AI 与人工", installed: previewInstalledManagedComponentIds.has("vocal-separation"), downloaded: false, installable: true, removable: previewInstalledManagedComponentIds.has("vocal-separation"), status: previewInstalledManagedComponentIds.has("vocal-separation") ? "已就绪" : "可安装本地运行环境" },
+    { id: "whisper-large-v3-turbo", displayName: "Whisper Large V3 Turbo", description: "可选的高速高精度 Whisper V3 Turbo 模型，用于歌词识别与翻唱填词（约 1.6 GB）。", audience: "AI 与人工", installed: previewInstalledManagedComponentIds.has("whisper-large-v3-turbo"), downloaded: false, installable: true, removable: previewInstalledManagedComponentIds.has("whisper-large-v3-turbo"), status: previewInstalledManagedComponentIds.has("whisper-large-v3-turbo") ? "已安装" : "可选模型（约 1.6 GB）" },
+    { id: "whisper-large-v3", displayName: "Whisper Large V3", description: "可选的最高精度 Whisper Large V3 模型，适合复杂唱腔与多语种歌词识别（约 3.1 GB）。", audience: "AI 与人工", installed: previewInstalledManagedComponentIds.has("whisper-large-v3"), downloaded: false, installable: true, removable: previewInstalledManagedComponentIds.has("whisper-large-v3"), status: previewInstalledManagedComponentIds.has("whisper-large-v3") ? "已安装" : "可选模型（约 3.1 GB）" },
     { id: "sandboxie", displayName: "Sandboxie Plus 1.18.2", description: `${BRAND.productNameZh} 并发隔离提供方；下载官方安装包后由用户交互安装。`, audience: "Windows 并发隔离", installed: false, downloaded: false, installable: true, removable: false, status: "可由 Toolbox 内置下载器下载官方 x64 安装包" },
   ],
   downloads: previewDownloads,
@@ -1107,6 +1112,19 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
     return previewDownloads as T;
   }
   if (command === "open_downloaded_component") return { succeeded: true, summary: "已打开 Sandboxie 安装包位置。", detail: "预览模式" } as T;
+  if (command === "get_whisper_configuration") return {
+    activeModel: previewWhisperModel,
+    models: [
+      { id: "small", displayName: "Whisper Small", description: "默认轻量识别模型（约 480 MB）。", approxSize: "~480 MB", repo: "Systran/faster-whisper-small", optional: false, installed: true, removable: false, active: previewWhisperModel === "small", status: "默认轻量模型" },
+      { id: "large-v3-turbo", componentId: "whisper-large-v3-turbo", displayName: "Whisper Large V3 Turbo", description: "高速高精度 Whisper V3 Turbo 模型（约 1.6 GB）。", approxSize: "~1.6 GB", repo: "mobiuslabsgmbh/faster-whisper-large-v3-turbo", optional: true, installed: previewInstalledManagedComponentIds.has("whisper-large-v3-turbo"), removable: previewInstalledManagedComponentIds.has("whisper-large-v3-turbo"), active: previewWhisperModel === "large-v3-turbo", status: previewInstalledManagedComponentIds.has("whisper-large-v3-turbo") ? "已安装" : "未安装" },
+      { id: "large-v3", componentId: "whisper-large-v3", displayName: "Whisper Large V3", description: "最高精度 Whisper Large V3 模型（约 3.1 GB）。", approxSize: "~3.1 GB", repo: "Systran/faster-whisper-large-v3", optional: true, installed: previewInstalledManagedComponentIds.has("whisper-large-v3"), removable: previewInstalledManagedComponentIds.has("whisper-large-v3"), active: previewWhisperModel === "large-v3", status: previewInstalledManagedComponentIds.has("whisper-large-v3") ? "已安装" : "未安装" },
+    ],
+  } as T;
+  if (command === "set_whisper_model") {
+    const next = String(args?.model ?? "small") as WhisperModelId;
+    if (next === "small" || next === "large-v3-turbo" || next === "large-v3") previewWhisperModel = next;
+    return { succeeded: true, summary: `Whisper 模型已切换为 ${previewWhisperModel}。`, detail: "预览模式" } as T;
+  }
   if (command === "remove_local_component") {
     const componentId = String(args?.id ?? "");
     if (!previewManagedComponentIds.has(componentId)) {
@@ -1664,6 +1682,8 @@ export const api = {
   getFfmpegConfiguration: () => call<FfmpegConfiguration>("get_ffmpeg_configuration"),
   setFfmpegDirectory: (directory: string | null) => call<OperationResult>("set_ffmpeg_directory", { directory }),
   openFfmpegDownloadPage: () => call<OperationResult>("open_ffmpeg_download_page"),
+  getWhisperConfiguration: () => call<WhisperConfiguration>("get_whisper_configuration"),
+  setWhisperModel: (model: WhisperModelId) => call<OperationResult>("set_whisper_model", { model }),
   probeMedia: (path: string) => call<MediaProbe>("probe_media", { path }),
   planAudioPrepare: (request: AudioPrepareRequest) =>
     call<AudioWritePlan>("plan_audio_prepare", { request }),

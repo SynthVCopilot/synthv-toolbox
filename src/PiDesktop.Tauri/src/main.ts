@@ -108,6 +108,8 @@ import type {
   ToolboxUpdateCheck,
   ToolboxUpdateDownload,
   TuningProfile,
+  WhisperConfiguration,
+  WhisperModelId,
   WorkflowRecipe,
   WorkflowResult,
 } from "./types";
@@ -266,6 +268,10 @@ let ffmpegDirectory: string | null | undefined;
 let ffmpegDirectoryDraft: string | undefined;
 let ffmpegConfigurationLoading = false;
 let ffmpegConfigurationGeneration = 0;
+let whisperConfiguration: WhisperConfiguration | undefined;
+let whisperModelDraft: WhisperModelId | undefined;
+let whisperConfigurationLoading = false;
+let whisperConfigurationGeneration = 0;
 let aiProviderPickerOpen = false;
 let aiModelPickerOpen = false;
 let aiModelPickerGeneration = 0;
@@ -994,6 +1000,7 @@ function scheduleDownloadPoll(): void {
       if (wasActive && !isActive) {
         await refresh();
         refreshAudioPreparationIfSelected();
+        if (page === "components") void loadWhisperConfiguration();
       }
       render();
     } catch (reason) {
@@ -2891,6 +2898,34 @@ async function saveFfmpegDirectory(directory: string | null): Promise<void> {
   refreshAudioRuntimeStatus();
 }
 
+async function loadWhisperConfiguration(): Promise<void> {
+  const generation = ++whisperConfigurationGeneration;
+  whisperModelDraft = undefined;
+  whisperConfigurationLoading = true;
+  try {
+    const configuration = await api.getWhisperConfiguration();
+    if (generation !== whisperConfigurationGeneration || page !== "components") return;
+    whisperConfiguration = configuration;
+  } catch (reason) {
+    if (generation !== whisperConfigurationGeneration || page !== "components") return;
+    error = formatError(reason);
+  } finally {
+    if (generation === whisperConfigurationGeneration && page === "components") {
+      whisperConfigurationLoading = false;
+      render();
+    }
+  }
+}
+
+async function saveWhisperModel(model: WhisperModelId): Promise<void> {
+  const result = await api.setWhisperModel(model);
+  setFeedback(result);
+  if (!result.succeeded) return;
+  whisperModelDraft = undefined;
+  whisperConfiguration = await api.getWhisperConfiguration();
+  await refresh();
+}
+
 function renderComponents(): string {
   if (!app) return "";
   const statusLabel = { queued: t("components.status.queued"), downloading: t("components.status.downloading"), installing: t("components.status.installing"), completed: t("components.status.completed"), failed: t("components.status.failed"), cancelled: t("components.status.cancelled") } as const;
@@ -2906,6 +2941,21 @@ function renderComponents(): string {
   const ffmpegControlsDisabled = busy || ffmpegConfigurationLoading;
   const ffmpegDirectoryValue = ffmpegDirectoryDraft ?? ffmpegDirectory ?? "";
   const ffmpegControls = `<form id="ffmpeg-config-form" class="ffmpeg-config-form"><label>${t("system.ffmpegLocalDirectory")}<div class="path-picker-control"><input id="ffmpeg-directory" name="directory" value="${escapeHtml(ffmpegDirectoryValue)}" placeholder="${t("system.ffmpegChooseDirectory")}" ${ffmpegControlsDisabled ? "disabled" : ""} />${pathPickerButton("ffmpeg-directory", "directory", ffmpegControlsDisabled)}</div></label><div class="button-row"><button class="primary" type="submit" ${ffmpegControlsDisabled ? "disabled" : ""}>${t("system.savePath")}</button><button class="secondary" type="button" data-clear-ffmpeg-directory ${ffmpegControlsDisabled || !ffmpegDirectory ? "disabled" : ""}>${t("system.clearSelection")}</button><button class="secondary" type="button" data-open-ffmpeg-download ${ffmpegControlsDisabled ? "disabled" : ""}>${t("system.manualDownload")}</button></div></form>`;
+  const whisperControlsDisabled = busy || whisperConfigurationLoading;
+  const activeWhisperModel: WhisperModelId = whisperModelDraft ?? whisperConfiguration?.activeModel ?? app.whisperModel ?? "small";
+  const whisperInstalled = (modelId: WhisperModelId): boolean => {
+    if (modelId === "small") return true;
+    const fromConfig = whisperConfiguration?.models.find((item) => item.id === modelId);
+    if (fromConfig) return fromConfig.installed;
+    const componentId = modelId === "large-v3-turbo" ? "whisper-large-v3-turbo" : "whisper-large-v3";
+    return app?.components.some((item) => item.id === componentId && item.installed) === true;
+  };
+  const whisperOptions: Array<{ id: WhisperModelId; label: string; installed: boolean }> = [
+    { id: "small", label: t("system.whisperModelSmall"), installed: true },
+    { id: "large-v3-turbo", label: t("system.whisperModelTurbo"), installed: whisperInstalled("large-v3-turbo") },
+    { id: "large-v3", label: t("system.whisperModelLargeV3"), installed: whisperInstalled("large-v3") },
+  ];
+  const whisperControls = `<form id="whisper-config-form" class="ffmpeg-config-form"><label>${t("system.whisperModelSelect")}<select id="whisper-model" name="model" ${whisperControlsDisabled ? "disabled" : ""}>${whisperOptions.map((option) => `<option value="${option.id}" ${activeWhisperModel === option.id ? "selected" : ""} ${!option.installed ? "disabled" : ""}>${escapeHtml(option.installed ? option.label : `${option.label} (${t("system.whisperModelNotInstalled")})`)}</option>`).join("")}</select></label><div class="button-row"><button class="primary" type="submit" ${whisperControlsDisabled ? "disabled" : ""}>${t("system.whisperModelSave")}</button></div></form>`;
   return `${queue}<div class="section-heading"><div><h2>${t("components.local")}</h2><p>${t("components.localDescription")}</p></div></div>
     <div class="component-list">${app.components.map((component) => {
       const task = app?.downloads.find((item) => item.componentId === component.id && ["queued", "downloading", "installing"].includes(item.status));
@@ -2930,7 +2980,11 @@ function renderComponents(): string {
       } else {
         actionButton = `<button class="secondary" disabled>${t("components.unavailable")}</button>`;
       }
-      const extra = component.id === "ffmpeg" ? `<div class="component-extra"><strong>${t("system.ffmpegSource")}</strong><small>${t("system.ffmpegSourceHelp")}</small>${ffmpegControls}</div>` : "";
+      const extra = component.id === "ffmpeg"
+        ? `<div class="component-extra"><strong>${t("system.ffmpegSource")}</strong><small>${t("system.ffmpegSourceHelp")}</small>${ffmpegControls}</div>`
+        : component.id === "pi-audio"
+          ? `<div class="component-extra"><strong>${t("system.whisperModelTitle")}</strong><small>${t("system.whisperModelHelp")}</small>${whisperControls}</div>`
+          : "";
       return `<article class="component-row"><span class="component-status ${component.installed || component.downloaded ? "ready" : ""}">${component.installed ? icon("check", 18) : icon("download", 18)}</span><div><h3>${escapeHtml(component.displayName)}</h3><p>${escapeHtml(component.description)}</p>${extra}</div>${actionButton}</article>`;
     }).join("")}</div>`;
 }
@@ -3799,6 +3853,17 @@ function wireForms(): void {
     const directory = document.querySelector<HTMLInputElement>("#ffmpeg-directory")?.value.trim() ?? "";
     ffmpegDirectoryDraft = directory;
     void run(() => saveFfmpegDirectory(directory || null));
+  });
+  document.querySelector<HTMLSelectElement>("#whisper-model")?.addEventListener("change", (event) => {
+    const value = (event.currentTarget as HTMLSelectElement).value;
+    whisperModelDraft = (value === "large-v3-turbo" || value === "large-v3" ? value : "small");
+  });
+  document.querySelector<HTMLFormElement>("#whisper-config-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const value = document.querySelector<HTMLSelectElement>("#whisper-model")?.value;
+    const model: WhisperModelId = value === "large-v3-turbo" || value === "large-v3" ? value : "small";
+    whisperModelDraft = model;
+    void run(() => saveWhisperModel(model));
   });
   document.querySelector<HTMLFormElement>("#bridge-form")?.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -4722,6 +4787,7 @@ document.addEventListener("click", (event) => {
     }
     if (enteringComponents) {
       void loadFfmpegConfiguration();
+      void loadWhisperConfiguration();
     }
     if (leavingHistory) stopHistoryRefresh();
     if (enteringToolCategory && (activeGroup?.id !== targetPage || workflowResult?.kind === "lyric-template")) {
@@ -4960,7 +5026,10 @@ document.addEventListener("click", (event) => {
     removingComponentId = componentId;
     void run(async () => {
       const result = await api.removeLocalComponent(componentId);
-      if (result.succeeded) await refresh();
+      if (result.succeeded) {
+        await refresh();
+        if (page === "components") void loadWhisperConfiguration();
+      }
       setFeedback(result);
     }).finally(() => {
       if (removingComponentId === componentId) removingComponentId = undefined;

@@ -20,6 +20,7 @@ import { createCreativeRuntime } from "./services/creative-runtime.js";
 import { createMediaImporter } from "./services/media-importer.js";
 import { createCoverAudio } from "./services/cover-audio.js";
 import { resolveFfmpegBinaries } from "./services/component-audio-commands.js";
+import { createWhisperModelsController } from "./services/whisper-models.js";
 import { bridgeCaptureTransport, captureExecutablePath, createAudioCaptureService } from "./services/audio-capture.js";
 import { createCreativeService } from "./services/creative-service.js";
 import { createComponentExecutor } from "./services/component-executor.js";
@@ -281,12 +282,18 @@ async function initializeServices(): Promise<void> {
   let agentTasks: ReturnType<typeof createAgentTaskService> | undefined;
   const creativeRoot = join(userData, "creative");
   const creativeRuntime = createCreativeRuntime({ dataRoot: creativeRoot, componentsRoot });
+  const whisperModels = createWhisperModelsController({
+    componentsDataRoot: join(userData, "components"),
+    creativeDataRoot: creativeRoot,
+    componentsRoot,
+    creativeRuntime,
+  });
   const coverScore = createCoverScoreService(creativeRoot);
   const coverHost = createCoverHost(gatedSynthvBridge, synthv);
   const cover = createCoverService({
     dataRoot: creativeRoot, runtime: creativeRuntime, score: coverScore, host: coverHost, ai: () => ai,
     importer: async python => createMediaImporter({ dataRoot: creativeRoot, python, ffmpegPath: (await resolveFfmpegBinaries({ dataRoot: join(userData, "components") })).ffmpeg }),
-    audio: async python => createCoverAudio({ dataRoot: creativeRoot, componentsRoot, python, ffmpegPath: (await resolveFfmpegBinaries({ dataRoot: join(userData, "components") })).ffmpeg }),
+    audio: async python => createCoverAudio({ dataRoot: creativeRoot, componentsRoot, python, ffmpegPath: (await resolveFfmpegBinaries({ dataRoot: join(userData, "components") })).ffmpeg, resolveWhisperModel: () => whisperModels.activeModel() }),
   });
   const audioCapture = createAudioCaptureService({
     platform: process.platform, systemVersion: process.getSystemVersion(),
@@ -294,8 +301,8 @@ async function initializeServices(): Promise<void> {
     transport: bridgeCaptureTransport(gatedSynthvBridge),
   });
   const creative = createCreativeService(creativeRoot, async (command, args, signal) => {
-    const runtime = await creativeRuntime.status();
-    return createComponentExecutor(componentsRoot, runtime.ready ? runtime.pythonPath : undefined, undefined, { dataRoot: creativeRoot })(command, args, signal);
+    const [runtime, whisperModel] = await Promise.all([creativeRuntime.status(), whisperModels.activeModel()]);
+    return createComponentExecutor(componentsRoot, runtime.ready ? runtime.pythonPath : undefined, undefined, { dataRoot: creativeRoot, whisperModel })(command, args, signal);
   }, gatedSynthvBridge, cover, { backupsEnabled: () => desktop.synthvEnabled(), tuning: { workMode: () => desktop.agentWorkMode(), synthv, audio: audioCapture }, complete: (system, input, signal) => ai.complete(system, input, signal) });
   const delivery = createSynthVDeliveryRegistry();
   // One process per enabled external server, shared by all sessions; nothing spawns until a session needs it.
@@ -392,6 +399,7 @@ async function initializeServices(): Promise<void> {
   commandRegistry = new ElectronCommandRegistry(runtimeHost, { ai, creative, desktop, synthv, externalMcp, audioCapture, componentAudio: {
     dataRoot: join(userData, "components"),
     creativeRuntime,
+    whisperModels,
     openExternal: url => shell.openExternal(url),
     reveal: async path => { shell.showItemInFolder(path); },
     saveFile: async defaultName => {
